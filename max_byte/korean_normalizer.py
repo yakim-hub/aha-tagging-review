@@ -1,0 +1,208 @@
+"""
+한글 정규화 모듈
+================
+NFD(분해형) → NFC(조합형) 유니코드 정규화 및 독립 자모 처리.
+DB 연결 객체(execute 메서드)만 있으면 어디서든 사용 가능.
+
+사용법:
+    from max_byte import KoreanNormalizer
+
+    normalizer = KoreanNormalizer(db)
+    normalizer.normalize(table, column="왓섭_대표메뉴명", pk="가맹점번호")
+"""
+
+import time
+import unicodedata
+
+import pandas as pd
+from sqlalchemy import text
+
+
+# U+1100-U+11FF: 한글 자모 분해 영역 (NFD 흔적)
+# MySQL REGEXP에서 사용할 패턴
+_NFD_MYSQL_REGEXP = '[\u1100-\u11FF]'
+
+# 독립 자모: ㄱ-ㅎ, ㅏ-ㅣ (의미 없는 단독 자모)
+_STANDALONE_JAMO_REGEXP = "[ㄱ-ㅎㅏ-ㅣ]"
+
+# Python 정규식용 패턴 (str.contains에서 사용)
+_NFD_PATTERN = '[\u1100-\u11FF]'
+
+
+class KoreanNormalizer:
+    """
+    한글 유니코드 정규화 처리.
+
+    db 객체는 execute(query) 메서드를 가져야 하며:
+    - SELECT → DataFrame 반환
+    - DML → affected rows (int) 반환
+    """
+
+    def __init__(self, db, *, chunk_size: int = 50_000, batch_size: int = 500):
+        self.db = db
+        self.chunk_size = chunk_size
+        self.batch_size = batch_size
+
+    def normalize(
+        self,
+        table: str,
+        column: str = "왓섭_대표메뉴명",
+        pk: str = "가맹점번호",
+    ) -> dict:
+        """
+        NFD→NFC 정규화 + 독립 자모 NULL 처리.
+
+        Args:
+            table: 대상 테이블명
+            column: 처리 대상 컬럼명
+            pk: Primary Key 컬럼명 (CASE WHEN 배치 UPDATE에 사용)
+
+        Returns:
+            {"nfd_fixed": int, "jamo_nulled": int}
+        """
+        print(f"\n{'='*65}")
+        print(f"🔤 한글 정규화 시작")
+        print(f"   테이블: {table} | 컬럼: {column}")
+        print(f"{'='*65}")
+
+        start = time.time()
+
+        nfd_count = self._fix_nfd(table, column, pk)
+        jamo_count = self._null_standalone_jamo(table, column)
+
+        elapsed = time.time() - start
+        total = nfd_count + jamo_count
+
+        print(f"\n📊 결과: NFD 정규화 {nfd_count:,}건 | 독립자모 NULL {jamo_count:,}건 | {elapsed:.2f}s")
+        if elapsed > 0 and total > 0:
+            print(f"   처리량: {total / elapsed:.0f}건/초")
+        print(f"{'='*65}")
+
+        return {"nfd_fixed": nfd_count, "jamo_nulled": jamo_count}
+
+    # ------------------------------------------------------------------
+    # NFD → NFC 정규화 (NFD 행만 조회 → 배치 UPDATE)
+    # ------------------------------------------------------------------
+
+    def _fix_nfd(self, table: str, column: str, pk: str) -> int:
+        """NFD 분해 텍스트를 NFC로 정규화.
+
+        최적화: NFD 패턴이 포함된 행만 DB에서 조회하여 처리량 최소화.
+        """
+        print("\n[Step 1] NFD → NFC 정규화...")
+
+        # NFD 패턴이 있는 행 수 먼저 확인
+        nfd_count_df = self.db.execute(
+            f"SELECT COUNT(*) AS cnt FROM {table} "
+            f"WHERE `{column}` REGEXP '{_NFD_MYSQL_REGEXP}'"
+        )
+        nfd_total_count = nfd_count_df['cnt'].iloc[0]
+        print(f"   NFD 포함 레코드: {nfd_total_count:,}건")
+
+        if nfd_total_count == 0:
+            print(f"   ✅ NFD 정규화: 0건 (NFD 없음)")
+            return 0
+
+        # NFD가 있는 행만 청크로 읽어서 처리
+        nfd_fixed = 0
+        processed = 0
+
+        while processed < nfd_total_count:
+            # NFD 행만 조회 (LIMIT만 사용, OFFSET 불필요 — 처리된 행은 더이상 매칭 안됨)
+            df = self.db.execute(f"""
+                SELECT `{pk}`, `{column}`
+                FROM {table}
+                WHERE `{column}` REGEXP '{_NFD_MYSQL_REGEXP}'
+                LIMIT {self.chunk_size}
+            """)
+
+            if df.empty:
+                break
+
+            # NFC 정규화 적용
+            df = df.copy()
+            df['_nfc'] = df[column].apply(
+                lambda x: unicodedata.normalize('NFC', x) if pd.notna(x) else x
+            )
+
+            # 배치 CASE WHEN UPDATE
+            for batch_start in range(0, len(df), self.batch_size):
+                batch = df.iloc[batch_start:batch_start + self.batch_size]
+                self._batch_update(table, column, pk, batch)
+
+            nfd_fixed += len(df)
+            processed += len(df)
+
+            print(f"   진행: {nfd_fixed:,}/{nfd_total_count:,} "
+                  f"({nfd_fixed / nfd_total_count * 100:.1f}%)")
+
+        print(f"   ✅ NFD 정규화: {nfd_fixed:,}건")
+        return nfd_fixed
+
+    def _batch_update(self, table: str, column: str, pk: str, batch_df) -> None:
+        """InnoDB 임시테이블 + UPDATE JOIN으로 배치 UPDATE.
+
+        pymysql executemany는 UPDATE에 대해 multi-row rewrite를 지원하지 않아
+        여전히 행당 개별 실행됨. 임시테이블에 INSERT (multi-row) 후
+        UPDATE JOIN 1회로 처리하여 DB 왕복 최소화.
+        """
+        params = [
+            (str(row[pk]), row["_nfc"])
+            for _, row in batch_df.iterrows()
+        ]
+
+        raw_conn = self.db._engine.raw_connection()
+        try:
+            cursor = raw_conn.cursor()
+
+            cursor.execute(
+                "CREATE TEMPORARY TABLE IF NOT EXISTS `_tmp_nfc` ("
+                "  `pk_val` VARCHAR(50) NOT NULL, "
+                "  `val` MEDIUMTEXT, "
+                "  PRIMARY KEY (`pk_val`)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+            )
+            cursor.execute("TRUNCATE TABLE `_tmp_nfc`")
+
+            # multi-row INSERT (pymysql이 자동으로 multi-row rewrite)
+            cursor.executemany(
+                "INSERT INTO `_tmp_nfc` (`pk_val`, `val`) VALUES (%s, %s)",
+                params,
+            )
+
+            # UPDATE JOIN — 1회 DB 왕복으로 전체 배치 반영
+            cursor.execute(
+                f"UPDATE {table} t "
+                f"INNER JOIN `_tmp_nfc` s ON t.`{pk}` = s.`pk_val` "
+                f"SET t.`{column}` = s.`val`"
+            )
+
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+    # ------------------------------------------------------------------
+    # 독립 자모 → NULL
+    # ------------------------------------------------------------------
+
+    def _null_standalone_jamo(self, table: str, column: str) -> int:
+        """독립 자모(ㄱ-ㅎ, ㅏ-ㅣ) 포함 레코드를 NULL 처리."""
+        print("\n[Step 2] 독립 자모 → NULL...")
+
+        count = self.db.execute(
+            f"SELECT COUNT(*) AS cnt FROM {table} "
+            f"WHERE `{column}` REGEXP '{_STANDALONE_JAMO_REGEXP}'"
+        )['cnt'].iloc[0]
+
+        print(f"   독립 자모 포함: {count:,}건")
+
+        if count > 0:
+            self.db.execute(
+                f"UPDATE {table} SET `{column}` = NULL "
+                f"WHERE `{column}` REGEXP '{_STANDALONE_JAMO_REGEXP}'"
+            )
+            print(f"   ✅ NULL 처리 완료")
+        else:
+            print(f"   ✅ 독립 자모 없음")
+
+        return count

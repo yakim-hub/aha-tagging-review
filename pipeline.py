@@ -1,0 +1,491 @@
+"""
+KB 왓섭 마트 데이터 파이프라인
+==============================
+4단계 순차 실행:
+  Step 0: copy              → merchant_mart 원본 테이블을 merchant_store로 복사
+  Step 1: kb_new_marketing  → 마케팅신업종 카테고리 매핑 (공통정보)
+  Step 2: max_byte          → 바이트 검증 / 한글 정규화 / 데이터 품질 정제
+           2-a: 공통정보 후처리
+           2-b: 평가정보 후처리
+  Step 3: txt               → TXT/Excel 전달 파일 생성
+
+원본(merchant_mart)은 읽기 전용, 모든 쓰기는 merchant_store 대상.
+
+Usage:
+    # 전체 파이프라인 (복사 → 변환 → 매핑 → 후처리 → 내보내기)
+    python pipeline.py --baseymd 202601 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" \\
+        --review-table "kb_왓섭_평가정보_2월전달용" \\
+        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+
+    # Step 0 스킵 (이미 복사된 테이블 사용)
+    python pipeline.py --baseymd 202601 --steps 1 2 3 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" \\
+        --review-table "kb_왓섭_평가정보_2월전달용" \\
+        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+"""
+
+import argparse
+import importlib.util
+import logging
+import sys
+import time
+from pathlib import Path
+
+# 프로젝트 루트
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import pandas as pd
+
+from db_utils import NcpDB
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+# DB 스키마 기본값
+SOURCE_DB = "merchant_mart"
+DEST_DB = "merchant_store"
+
+
+# ============================================================
+# Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)
+# ============================================================
+def step_copy_tables(db: NcpDB, table_name: str,
+                     source_db: str = SOURCE_DB,
+                     dest_db: str = DEST_DB) -> None:
+    """원본 테이블을 dest DB로 구조+데이터 복사.
+
+    이미 존재하면 DROP 후 재생성.
+    """
+    src = f"{source_db}.{table_name}"
+    dst = f"{dest_db}.{table_name}"
+
+    # 기존 테이블 DROP
+    db.update(f"DROP TABLE IF EXISTS {dst}")
+    logger.info(f"  {src} → {dst} 복사 중...")
+
+    db.update(f"CREATE TABLE {dst} AS SELECT * FROM {src}")
+
+    # 행 수 확인
+    df = db.execute(f"SELECT COUNT(*) AS cnt FROM {dst}")
+    cnt = df.iloc[0, 0]
+    logger.info(f"  복사 완료: {cnt:,}건")
+
+
+def step_copy(db: NcpDB, common_table: str, review_table: str | None,
+              source_db: str = SOURCE_DB, dest_db: str = DEST_DB,
+              common: bool = True, review: bool = True) -> None:
+    """Step 0: merchant_mart → merchant_store 테이블 복사"""
+    logger.info("Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)")
+
+    if common:
+        step_copy_tables(db, common_table, source_db, dest_db)
+
+    if review and review_table:
+        step_copy_tables(db, review_table, source_db, dest_db)
+
+
+# ============================================================
+# Step 1: 마케팅신업종 카테고리 매핑 (공통정보)
+# ============================================================
+_MAPPING_SHEET_CANDIDATES = ('카테고리매핑_취합본_수정', '카테고리매핑_취합본')
+
+
+def _needs_conversion(path: Path) -> bool:
+    """원본 매핑 엑셀인지 판별 (변환 필요 여부)."""
+    if path.suffix.lower() != '.xlsx':
+        return False
+    xls = pd.ExcelFile(path)
+    if '마케팅신업종룰' in xls.sheet_names:
+        return False
+    return any(name in xls.sheet_names for name in _MAPPING_SHEET_CANDIDATES)
+
+
+def step_marketing(db: NcpDB, rule_file: str, common_table: str,
+                   chunk_size: int = 10000, num_workers: int = 8) -> dict:
+    """kb_new_marketing 매핑 실행 (dest DB 테이블 대상)"""
+    logger.info("Step 1: 마케팅신업종 카테고리 매핑")
+
+    # 원본 매핑 엑셀이면 자동 변환
+    rule_path = Path(rule_file)
+    if _needs_conversion(rule_path):
+        logger.info("  원본 매핑 엑셀 감지 → converter 자동 실행")
+        from kb_new_marketing.rule_converter import convert
+        rule_file = convert(str(rule_path))
+        logger.info(f"  변환 완료: {rule_file}")
+
+    # worker 모듈 동적 import (한글 파일명)
+    worker_path = PROJECT_ROOT / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
+    spec = importlib.util.spec_from_file_location("KB마케팅신업종_매칭_worker", worker_path)
+    worker = importlib.util.module_from_spec(spec)
+    sys.modules["KB마케팅신업종_매칭_worker"] = worker
+    spec.loader.exec_module(worker)
+
+    # 테이블 검증
+    from kb_new_marketing.main import validate_target_table
+    if not validate_target_table(db, common_table):
+        raise RuntimeError(f"테이블 검증 실패: {common_table}")
+
+    result = worker.run_category_mapping(
+        rule_filepath=rule_file,
+        target_table=common_table,
+        chunk_size=chunk_size,
+        num_workers=num_workers,
+        engine=db._engine,
+    )
+
+    summary = result.get("summary", {})
+    logger.info(f"  매핑 완료 — 전체: {summary.get('total', 0):,}건, "
+                f"신규: {summary.get('new', 0):,}건, "
+                f"변경: {summary.get('changed', 0):,}건")
+    return result
+
+
+# ============================================================
+# Step 2: 바이트 검증 / 한글 정규화 / 데이터 품질 정제
+# ============================================================
+def step_postprocess_common(db: NcpDB, common_table: str,
+                            byte_columns: dict = None,
+                            byte_limits: dict = None,
+                            comma_cols: set = None,
+                            normalize_col: str = "왓섭_대표메뉴명",
+                            pk: str = "가맹점번호") -> dict:
+    """공통정보 후처리"""
+    logger.info("Step 2-a: 공통정보 후처리")
+
+    from max_byte import Postprocessor
+
+    if byte_columns is None:
+        byte_columns = {
+            "기준년월": "기준년월_이슈",
+            "가맹점번호": "가맹점번호_이슈",
+            "왓섭_사업자등록번호": "사업자등록번호_이슈",
+            "왓섭_도로명우편번호": "우편번호_이슈",
+            "왓섭_대분류_카테고리명": "대분류_이슈",
+            "왓섭_중분류_카테고리명": "중분류_이슈",
+            "왓섭_소분류_카테고리명": "소분류_이슈",
+            "왓섭_세분류_카테고리명": "세분류_이슈",
+            "왓섭_세세분류_카테고리명": "세세분류_이슈",
+            "왓섭_브랜드명": "브랜드명_이슈",
+            "왓섭_가맹점명": "가맹점명_이슈",
+            "왓섭_대표메뉴명": "대표메뉴명_이슈",
+            "왓섭_도로명주소": "도로명주소_이슈",
+            "왓섭_정기휴무일": "정기휴무일_이슈",
+            "왓섭_주요_해시태그": "해시태그_이슈",
+            "왓섭_가맹점대표연락처": "연락처_이슈",
+            "왓섭_월요일_영업시간": "월영업_이슈",
+            "왓섭_화요일_영업시간": "화영업_이슈",
+            "왓섭_수요일_영업시간": "수영업_이슈",
+            "왓섭_목요일_영업시간": "목영업_이슈",
+            "왓섭_금요일_영업시간": "금영업_이슈",
+            "왓섭_토요일_영업시간": "토영업_이슈",
+            "왓섭_일요일_영업시간": "일영업_이슈",
+            "왓섭_공휴일_영업시간": "공휴일영업_이슈",
+            "마케팅신업종대분류구분명": "마케팅대분류_이슈",
+            "마케팅신업종중분류구분명": "마케팅중분류_이슈",
+            "마케팅신업종세분류구분명": "마케팅세분류_이슈",
+            "마케팅신업종세세분류구분명": "마케팅세세분류_이슈",
+            "마케팅신업종세세분류구분코드": "마케팅코드_이슈",
+            "왓섭_표준산업분류코드": "표준산업분류_이슈",
+            "왓섭_카테고리코드": "카테고리코드_이슈",
+            "왓섭_브랜드코드": "브랜드코드_이슈",
+        }
+    if byte_limits is None:
+        byte_limits = {
+            "기준년월": 6,
+            "가맹점번호": 15,
+            "왓섭_사업자등록번호": 10,
+            "왓섭_도로명우편번호": 5,
+            "왓섭_대분류_카테고리명": 64,
+            "왓섭_중분류_카테고리명": 64,
+            "왓섭_소분류_카테고리명": 64,
+            "왓섭_세분류_카테고리명": 64,
+            "왓섭_세세분류_카테고리명": 64,
+            "왓섭_브랜드명": 64,
+            "왓섭_가맹점명": 128,
+            "왓섭_대표메뉴명": 128,
+            "왓섭_도로명주소": 256,
+            "왓섭_정기휴무일": 256,
+            "왓섭_주요_해시태그": 256,
+            "왓섭_가맹점대표연락처": 16,
+            "왓섭_월요일_영업시간": 32,
+            "왓섭_화요일_영업시간": 32,
+            "왓섭_수요일_영업시간": 32,
+            "왓섭_목요일_영업시간": 32,
+            "왓섭_금요일_영업시간": 32,
+            "왓섭_토요일_영업시간": 32,
+            "왓섭_일요일_영업시간": 32,
+            "왓섭_공휴일_영업시간": 32,
+            "마케팅신업종대분류구분명": 4000,
+            "마케팅신업종중분류구분명": 4000,
+            "마케팅신업종세분류구분명": 4000,
+            "마케팅신업종세세분류구분명": 4000,
+            "마케팅신업종세세분류구분코드": 4000,
+            "왓섭_표준산업분류코드": 5,
+            "왓섭_카테고리코드": 13,
+            "왓섭_브랜드코드": 13,
+        }
+    if comma_cols is None:
+        comma_cols = {"왓섭_대표메뉴명", "왓섭_정기휴무일", "왓섭_주요_해시태그"}
+
+    pp = Postprocessor(db)
+    return pp.run(
+        table=common_table,
+        byte_columns=byte_columns,
+        byte_limits=byte_limits,
+        comma_cols=comma_cols,
+        normalize_col=normalize_col,
+        pk=pk,
+    )
+
+
+def step_postprocess_review(db: NcpDB, review_table: str,
+                            review_col: str = "왓섭_온라인리뷰내용",
+                            byte_limit: int = 3900,
+                            delimiter: str = "|::|",
+                            pk: str = "가맹점번호") -> dict:
+    """평가정보 후처리"""
+    logger.info("Step 2-b: 평가정보 후처리")
+
+    from max_byte import Postprocessor
+
+    pp = Postprocessor(db)
+    return pp.run_review(
+        table=review_table,
+        review_col=review_col,
+        byte_limit=byte_limit,
+        delimiter=delimiter,
+        pk=pk,
+    )
+
+
+# ============================================================
+# Step 3: TXT/Excel 전달 파일 생성
+# ============================================================
+def step_export(db: NcpDB, baseymd: str,
+                common_table: str | None = None,
+                review_table: str | None = None,
+                output_dir: str = "./data/KB국민카드",
+                common: bool = True, review: bool = True,
+                export_split: bool = True, export_excel: bool = False) -> None:
+    """txt 모듈로 공통정보/평가정보 TXT 내보내기 (dest DB 테이블 대상)"""
+    logger.info("Step 3: TXT/Excel 전달 파일 생성")
+
+    # txt 모듈 동적 import (한글 파일명)
+    txt_path = PROJECT_ROOT / "txt" / "KB전달데이터_구분자변환.py"
+    spec = importlib.util.spec_from_file_location("KB전달데이터_구분자변환", txt_path)
+    txt_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(txt_mod)
+
+    if common and common_table:
+        logger.info(f"  공통정보 TXT 내보내기 (소스: {common_table})")
+        txt_mod.process_common_data(
+            db, baseymd, output_dir,
+            table=common_table,
+            export_single=True,
+            export_split_txt_flag=export_split,
+            export_excel=export_excel,
+        )
+
+    if review and review_table:
+        logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
+        txt_mod.process_review_data(
+            db, baseymd, output_dir,
+            table=review_table,
+            export_single=True,
+            export_split_txt_flag=export_split,
+            export_excel=export_excel,
+        )
+
+
+# ============================================================
+# 파이프라인 메인
+# ============================================================
+def run_pipeline(
+    baseymd: str,
+    common_table: str,
+    review_table: str = None,
+    steps: list[int] = None,
+    rule_file: str = None,
+    source_db: str = SOURCE_DB,
+    dest_db: str = DEST_DB,
+    output_dir: str = "./data/KB국민카드",
+    chunk_size: int = 10000,
+    num_workers: int = 8,
+    common: bool = True,
+    review: bool = True,
+) -> None:
+    """
+    전체 파이프라인 실행.
+
+    - Step 0: merchant_mart(source) → merchant_store(dest) 테이블 복사
+    - Step 1~3: merchant_store(dest) 테이블 대상으로 매핑/후처리/내보내기
+
+    Args:
+        baseymd: 기준년월 (예: 202601)
+        common_table: 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)
+        review_table: 테이블명 (스키마 제외)
+        steps: 실행할 단계 리스트 (기본: [0,1,2,3] 전체)
+        rule_file: 마케팅신업종 룰 파일 경로 (Step 1 필요)
+        source_db: 원본 DB (기본: merchant_mart)
+        dest_db: 대상 DB (기본: merchant_store)
+        output_dir: TXT 출력 디렉토리
+        chunk_size: 마케팅신업종 매핑 청크 크기
+        num_workers: 마케팅신업종 매핑 워커 수
+        common: 공통정보 처리 여부
+        review: 평가정보 처리 여부
+    """
+    if steps is None:
+        steps = [0, 1, 2, 3]
+
+    # dest DB 기준 정규화된 테이블명 (Step 1~3에서 사용)
+    dest_common = f"{dest_db}.{common_table}"
+    dest_review = f"{dest_db}.{review_table}" if review_table else None
+
+    total_start = time.time()
+
+    logger.info("=" * 70)
+    logger.info("KB 왓섭 마트 파이프라인 시작")
+    logger.info(f"  기준년월: {baseymd}")
+    logger.info(f"  원본 DB: {source_db}")
+    logger.info(f"  대상 DB: {dest_db}")
+    logger.info(f"  공통정보: {common_table}")
+    logger.info(f"  평가정보: {review_table or '(없음)'}")
+    logger.info(f"  실행 단계: {steps}")
+    logger.info("=" * 70)
+
+    with NcpDB() as db:
+        logger.info("DB 연결 성공")
+
+        # Step 0: 원본 테이블 복사
+        if 0 in steps:
+            t = time.time()
+            step_copy(db, common_table, review_table,
+                      source_db, dest_db, common, review)
+            logger.info(f"  Step 0 완료 ({time.time() - t:.1f}s)")
+
+        # Step 1: 마케팅신업종 매핑 (dest 테이블 대상)
+        if 1 in steps:
+            if not rule_file:
+                raise ValueError("Step 1 실행에는 --rule-file 이 필요합니다.")
+            t = time.time()
+            step_marketing(db, rule_file, dest_common, chunk_size, num_workers)
+            logger.info(f"  Step 1 완료 ({time.time() - t:.1f}s)")
+
+        # Step 2: 후처리 (dest 테이블 대상)
+        if 2 in steps:
+            # 2-a: 공통정보
+            if common:
+                t = time.time()
+                step_postprocess_common(db, dest_common)
+                logger.info(f"  Step 2-a 완료 ({time.time() - t:.1f}s)")
+
+            # 2-b: 평가정보
+            if review and dest_review:
+                t = time.time()
+                step_postprocess_review(db, dest_review)
+                logger.info(f"  Step 2-b 완료 ({time.time() - t:.1f}s)")
+
+        # Step 3: TXT 내보내기 (dest 테이블 대상)
+        if 3 in steps:
+            t = time.time()
+            step_export(db, baseymd, dest_common, dest_review,
+                        output_dir, common, review)
+            logger.info(f"  Step 3 완료 ({time.time() - t:.1f}s)")
+
+    elapsed = time.time() - total_start
+    logger.info("=" * 70)
+    logger.info(f"파이프라인 완료 | 총 {elapsed:.1f}s ({elapsed / 60:.1f}분)")
+    logger.info("=" * 70)
+
+
+# ============================================================
+# CLI
+# ============================================================
+def main():
+    parser = argparse.ArgumentParser(
+        description="KB 왓섭 마트 데이터 파이프라인",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+예시:
+    # 전체 파이프라인 (merchant_mart → merchant_store 복사 → 매핑 → 후처리 → 내보내기)
+    python pipeline.py --baseymd 202601 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" \\
+        --review-table "kb_왓섭_평가정보_2월전달용" \\
+        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+
+    # Step 0 스킵 (이미 복사된 테이블에서 매핑부터)
+    python pipeline.py --baseymd 202601 --steps 1 2 3 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" \\
+        --review-table "kb_왓섭_평가정보_2월전달용" \\
+        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+
+    # 후처리 + 내보내기만
+    python pipeline.py --baseymd 202601 --steps 2 3 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" \\
+        --review-table "kb_왓섭_평가정보_2월전달용"
+
+    # 공통정보만
+    python pipeline.py --baseymd 202601 \\
+        --common-table "kb_왓섭_공통정보_2월전달용" --common-only \\
+        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        """,
+    )
+
+    parser.add_argument("--baseymd", required=True, help="기준년월 (예: 202601)")
+    parser.add_argument("--common-table", required=True,
+                        help="공통정보 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)")
+    parser.add_argument("--review-table", default=None,
+                        help="평가정보 테이블명 (스키마 제외)")
+    parser.add_argument("--steps", nargs="+", type=int, default=[0, 1, 2, 3],
+                        help="실행할 단계 (기본: 0 1 2 3)")
+    parser.add_argument("--rule-file", default=None,
+                        help="마케팅신업종 룰 파일 경로 (Step 1 필요)")
+    parser.add_argument("--source-db", default=SOURCE_DB,
+                        help=f"원본 DB (기본: {SOURCE_DB})")
+    parser.add_argument("--dest-db", default=DEST_DB,
+                        help=f"대상 DB (기본: {DEST_DB})")
+    parser.add_argument("--output-dir", default="./data/KB국민카드",
+                        help="TXT 출력 디렉토리")
+    parser.add_argument("--chunk-size", type=int, default=10000,
+                        help="Step 1 청크 크기 (기본: 10000)")
+    parser.add_argument("--workers", type=int, default=8,
+                        help="Step 1 워커 수 (기본: 8)")
+    parser.add_argument("--common-only", action="store_true",
+                        help="공통정보만 처리")
+    parser.add_argument("--review-only", action="store_true",
+                        help="평가정보만 처리")
+
+    args = parser.parse_args()
+
+    common = not args.review_only
+    review = not args.common_only
+
+    try:
+        run_pipeline(
+            baseymd=args.baseymd,
+            common_table=args.common_table,
+            review_table=args.review_table,
+            steps=args.steps,
+            rule_file=args.rule_file,
+            source_db=args.source_db,
+            dest_db=args.dest_db,
+            output_dir=args.output_dir,
+            chunk_size=args.chunk_size,
+            num_workers=args.workers,
+            common=common,
+            review=review,
+        )
+    except Exception as e:
+        logger.error(f"파이프라인 실패: {e}", exc_info=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
