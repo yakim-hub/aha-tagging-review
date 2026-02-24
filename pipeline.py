@@ -61,15 +61,27 @@ def step_copy_tables(db: NcpDB, table_name: str,
                      dest_db: str = DEST_DB) -> None:
     """원본 테이블을 dest DB로 구조+데이터 복사.
 
-    이미 존재하면 DROP 후 재생성.
+    기존 테이블이 있으면 _backup으로 RENAME 후 재생성.
     """
     src = f"{source_db}.{table_name}"
     dst = f"{dest_db}.{table_name}"
+    bak = f"{dest_db}.{table_name}_backup"
 
-    # 기존 테이블 DROP
-    db.update(f"DROP TABLE IF EXISTS {dst}")
+    # 기존 backup 테이블 제거 → 현재 테이블을 backup으로 RENAME
+    db.update(f"DROP TABLE IF EXISTS {bak}")
+
+    # 현재 테이블이 존재하면 backup으로 RENAME
+    exists = db.execute(
+        f"SELECT COUNT(*) AS cnt FROM information_schema.TABLES "
+        f"WHERE TABLE_SCHEMA = '{dest_db}' AND TABLE_NAME = '{table_name}'"
+    )['cnt'].iloc[0]
+
+    if exists:
+        db.update(f"RENAME TABLE {dst} TO {bak}")
+        logger.info(f"  기존 테이블 백업: {dst} → {bak}")
+
+    # 원본에서 새로 복사
     logger.info(f"  {src} → {dst} 복사 중...")
-
     db.update(f"CREATE TABLE {dst} AS SELECT * FROM {src}")
 
     # 행 수 확인

@@ -109,40 +109,82 @@ class ByteValidator:
     # 절삭
     # ------------------------------------------------------------------
 
-    def fix_overflow_byte_aware(self, table: str, col: str, limit: int) -> int:
+    def fix_overflow_byte_aware(self, table: str, col: str, limit: int,
+                                pk: str = None) -> int:
         """
         바이트 기반 절삭 (한글 3바이트 고려).
         1차: 근사 절삭(limit//3 글자) → 2차: 1글자씩 미세 조정.
+        PK가 있으면 초과 행만 대상으로 처리하여 풀스캔 회피.
         """
         print(f"🔧 {col} | 바이트 기반 절삭 중... (limit: {limit})")
+
+        if pk is None:
+            pk = self._detect_pk(table)
 
         approx_chars = limit // 3
         start = time.time()
 
-        initial = self.db.execute(
-            f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
-            f"WHERE LENGTH(`{col}`) > {limit}"
-        )
-
-        remaining = self.db.execute(
-            f"SELECT COUNT(*) AS cnt FROM {table} WHERE LENGTH(`{col}`) > {limit}"
-        )['cnt'].iloc[0]
-
-        trim_iters = 0
-        if remaining > 0:
-            trim_q = (
-                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
-                f"WHERE LENGTH(`{col}`) > {limit}"
+        if pk:
+            # PK 기반: 초과 행만 조회 후 대상 UPDATE
+            over_df = self.db.execute(
+                f"SELECT `{pk}` FROM {table} WHERE LENGTH(`{col}`) > {limit}"
             )
+            if over_df.empty:
+                print(f"✅ {col:25s} | 바이트절삭 | 초과 없음")
+                return 0
+
+            pk_list = over_df[pk].tolist()
+            placeholders = ', '.join(f"'{v}'" for v in pk_list)
+
+            initial = self.db.execute(
+                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
+                f"WHERE `{pk}` IN ({placeholders})"
+            )
+
+            # 미세조정
+            trim_iters = 0
             for _ in range(100):
-                if self.db.execute(trim_q) == 0:
+                still_df = self.db.execute(
+                    f"SELECT `{pk}` FROM {table} "
+                    f"WHERE `{pk}` IN ({placeholders}) AND LENGTH(`{col}`) > {limit}"
+                )
+                if still_df.empty:
                     break
+                still_pks = ', '.join(f"'{v}'" for v in still_df[pk].tolist())
+                self.db.execute(
+                    f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
+                    f"WHERE `{pk}` IN ({still_pks})"
+                )
                 trim_iters += 1
 
-        elapsed = time.time() - start
-        total = initial + remaining
-        print(f"✅ {col:25s} | 바이트절삭 | 수정: {total:,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
-        return total
+            elapsed = time.time() - start
+            print(f"✅ {col:25s} | 바이트절삭 | 수정: {len(pk_list):,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
+            return len(pk_list)
+        else:
+            # PK 없음 → 기존 풀스캔 방식
+            initial = self.db.execute(
+                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
+                f"WHERE LENGTH(`{col}`) > {limit}"
+            )
+            remaining = self.db.execute(
+                f"SELECT COUNT(*) AS cnt FROM {table} WHERE LENGTH(`{col}`) > {limit}"
+            )['cnt'].iloc[0]
+
+            trim_iters = 0
+            if remaining > 0:
+                trim_q = (
+                    f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
+                    f"WHERE LENGTH(`{col}`) > {limit}"
+                )
+                for _ in range(100):
+                    if self.db.execute(trim_q) == 0:
+                        break
+                    trim_iters += 1
+
+            elapsed = time.time() - start
+            total = initial + remaining
+            print(f"✅ {col:25s} | 바이트절삭 | 수정: {total:,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
+            return total
 
     def fix_overflow(
         self,
@@ -206,56 +248,162 @@ class ByteValidator:
         limit: int,
         delimiter: str,
         max_iterations: int = 10,
+        pk: str = None,
     ) -> int:
         """
         구분자 기준 반복 절삭 → 남은 건은 바이트 기반 절삭 폴백.
         리뷰 내용(|::|), 메뉴명(, ) 등에 사용.
+
+        PK가 지정되면 초과 행을 PK로 특정하여 풀스캔을 회피한다.
         """
         print(f"🔧 {col} | {delimiter} 구분자 기준 반복 절삭 중...")
 
         total_updated = 0
         dl = len(delimiter)
 
-        update_q = (
-            f"UPDATE {table} SET `{col}` = "
-            f"SUBSTRING_INDEX(`{col}`, '{delimiter}', "
-            f"(LENGTH(`{col}`) - LENGTH(REPLACE(`{col}`, '{delimiter}', ''))) / {dl}) "
-            f"WHERE LENGTH(`{col}`) > {limit} AND LOCATE('{delimiter}', `{col}`) > 0"
-        )
+        # PK 미지정 시 자동 감지
+        if pk is None:
+            pk = self._detect_pk(table)
 
-        for i in range(1, max_iterations + 1):
-            start = time.time()
-            result = self.db.execute(update_q)
-            elapsed = time.time() - start
-
-            if result == 0:
-                break
-            total_updated += result
-            print(f"  ↳ 반복 {i}: {result:,}행 수정 | {elapsed:.2f}s")
-
-        # 폴백: 구분자 없는 건 바이트 기반 절삭
-        approx_chars = limit // 3
-        self.db.execute(
-            f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
-            f"WHERE LENGTH(`{col}`) > {limit}"
-        )
-
-        remaining = self.db.execute(
-            f"SELECT COUNT(*) AS cnt FROM {table} WHERE LENGTH(`{col}`) > {limit}"
-        )['cnt'].iloc[0]
-
-        if remaining > 0:
-            trim_q = (
-                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
-                f"WHERE LENGTH(`{col}`) > {limit}"
+        if pk:
+            # PK 기반 최적화: 초과 행만 SELECT 후 IN 절로 UPDATE
+            total_updated = self._iterative_with_pk(
+                table, col, limit, delimiter, dl, pk, max_iterations
             )
-            for _ in range(100):
-                if self.db.execute(trim_q) == 0:
+        else:
+            # PK 없으면 기존 풀스캔 방식 (폴백)
+            update_q = (
+                f"UPDATE {table} SET `{col}` = "
+                f"SUBSTRING_INDEX(`{col}`, '{delimiter}', "
+                f"(LENGTH(`{col}`) - LENGTH(REPLACE(`{col}`, '{delimiter}', ''))) / {dl}) "
+                f"WHERE LENGTH(`{col}`) > {limit} AND LOCATE('{delimiter}', `{col}`) > 0"
+            )
+            for i in range(1, max_iterations + 1):
+                start = time.time()
+                result = self.db.execute(update_q)
+                elapsed = time.time() - start
+                if result == 0:
                     break
-            print(f"  ↳ 구분자 없는 건 처리: {remaining:,}행")
+                total_updated += result
+                print(f"  ↳ 반복 {i}: {result:,}행 수정 | {elapsed:.2f}s")
+
+        # 폴백: 구분자 없는 건 → 바이트 기반 절삭
+        self._fallback_byte_truncate(table, col, limit, pk)
 
         print(f"✅ 총 {total_updated:,}행 수정 완료!")
         return total_updated
+
+    def _iterative_with_pk(
+        self, table, col, limit, delimiter, dl, pk, max_iterations
+    ) -> int:
+        """PK 기반 반복 구분자 절삭 (풀스캔 회피)."""
+        total_updated = 0
+
+        for i in range(1, max_iterations + 1):
+            start = time.time()
+
+            # 초과 행 PK 조회 (소수이므로 빠름)
+            over_df = self.db.execute(
+                f"SELECT `{pk}` FROM {table} "
+                f"WHERE LENGTH(`{col}`) > {limit} AND LOCATE('{delimiter}', `{col}`) > 0"
+            )
+            if over_df.empty:
+                break
+
+            pk_list = over_df[pk].tolist()
+            batch_size = 500
+            batch_updated = 0
+
+            for idx in range(0, len(pk_list), batch_size):
+                batch = pk_list[idx:idx + batch_size]
+                placeholders = ', '.join(f"'{v}'" for v in batch)
+                result = self.db.execute(
+                    f"UPDATE {table} SET `{col}` = "
+                    f"SUBSTRING_INDEX(`{col}`, '{delimiter}', "
+                    f"(LENGTH(`{col}`) - LENGTH(REPLACE(`{col}`, '{delimiter}', ''))) / {dl}) "
+                    f"WHERE `{pk}` IN ({placeholders})"
+                )
+                batch_updated += result
+
+            elapsed = time.time() - start
+            total_updated += batch_updated
+            print(f"  ↳ 반복 {i}: {batch_updated:,}행 수정 | {elapsed:.2f}s")
+
+        return total_updated
+
+    def _detect_pk(self, table: str) -> str | None:
+        """테이블의 PK 또는 유니크 컬럼 자동 감지."""
+        parts = table.split('.')
+        if len(parts) == 2:
+            schema, tbl = parts
+        else:
+            schema, tbl = None, table
+
+        where = f"TABLE_NAME = '{tbl}'"
+        if schema:
+            where = f"TABLE_SCHEMA = '{schema}' AND {where}"
+
+        pk_df = self.db.execute(
+            f"SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            f"WHERE {where} AND COLUMN_KEY IN ('PRI', 'UNI') "
+            f"ORDER BY COLUMN_KEY LIMIT 1"
+        )
+        if not pk_df.empty:
+            return pk_df.iloc[0, 0]
+        return None
+
+    def _fallback_byte_truncate(self, table, col, limit, pk=None) -> None:
+        """구분자 없는 초과 건 → 바이트 기반 절삭 폴백."""
+        approx_chars = limit // 3
+
+        if pk:
+            over_df = self.db.execute(
+                f"SELECT `{pk}` FROM {table} WHERE LENGTH(`{col}`) > {limit}"
+            )
+            if over_df.empty:
+                return
+
+            pk_list = over_df[pk].tolist()
+            placeholders = ', '.join(f"'{v}'" for v in pk_list)
+
+            self.db.execute(
+                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
+                f"WHERE `{pk}` IN ({placeholders})"
+            )
+
+            # 미세조정 (여전히 초과인 건)
+            for _ in range(100):
+                still_df = self.db.execute(
+                    f"SELECT `{pk}` FROM {table} "
+                    f"WHERE `{pk}` IN ({placeholders}) AND LENGTH(`{col}`) > {limit}"
+                )
+                if still_df.empty:
+                    break
+                still_pks = ', '.join(f"'{v}'" for v in still_df[pk].tolist())
+                self.db.execute(
+                    f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
+                    f"WHERE `{pk}` IN ({still_pks})"
+                )
+
+            if len(pk_list) > 0:
+                print(f"  ↳ 구분자 없는 건 처리: {len(pk_list):,}행")
+        else:
+            self.db.execute(
+                f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
+                f"WHERE LENGTH(`{col}`) > {limit}"
+            )
+            remaining = self.db.execute(
+                f"SELECT COUNT(*) AS cnt FROM {table} WHERE LENGTH(`{col}`) > {limit}"
+            )['cnt'].iloc[0]
+            if remaining > 0:
+                trim_q = (
+                    f"UPDATE {table} SET `{col}` = LEFT(`{col}`, CHAR_LENGTH(`{col}`) - 1) "
+                    f"WHERE LENGTH(`{col}`) > {limit}"
+                )
+                for _ in range(100):
+                    if self.db.execute(trim_q) == 0:
+                        break
+                print(f"  ↳ 구분자 없는 건 처리: {remaining:,}행")
 
     # ------------------------------------------------------------------
     # 통합 워크플로우
@@ -267,6 +415,7 @@ class ByteValidator:
         columns: dict,
         limits: dict,
         comma_delimited_cols: set,
+        pk: str = None,
     ):
         """
         통합 검증 + 자동 절삭.
@@ -276,6 +425,7 @@ class ByteValidator:
             columns: {컬럼명: 별칭} 매핑
             limits: {컬럼명: 바이트제한} 매핑
             comma_delimited_cols: 쉼표 구분 컬럼 집합
+            pk: Primary Key 컬럼 (None이면 자동 감지)
         """
         issue_cols = self.check_limits(table, columns, limits)
 
@@ -295,9 +445,11 @@ class ByteValidator:
             limit = limits.get(col_name, 4000)
 
             if col_name in comma_delimited_cols:
-                self.fix_overflow_iterative(table, col_name, limit, delimiter=", ")
+                self.fix_overflow_iterative(
+                    table, col_name, limit, delimiter=", ", pk=pk
+                )
             else:
-                self.fix_overflow_byte_aware(table, col_name, limit)
+                self.fix_overflow_byte_aware(table, col_name, limit, pk=pk)
 
         print(f"\n🏁 완료! {len(issue_cols)}개 컬럼 처리됨")
 

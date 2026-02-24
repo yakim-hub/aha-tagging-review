@@ -94,7 +94,7 @@ class Postprocessor:
         print(f"\n{'─'*70}")
         print(f"📌 Step 2.1: 바이트 검증 & 절삭")
         print(f"{'─'*70}")
-        self.byte_validator.validate_and_fix(table, byte_columns, byte_limits, comma_cols)
+        self.byte_validator.validate_and_fix(table, byte_columns, byte_limits, comma_cols, pk=pk)
         results['byte_validation'] = 'done'
 
         # Step 2.2: 한글 정규화
@@ -167,7 +167,7 @@ class Postprocessor:
         over_count = self.byte_validator.check_single_column(table, review_col, byte_limit)
         if over_count > 0:
             self.byte_validator.fix_overflow_iterative(
-                table, review_col, byte_limit, delimiter=delimiter
+                table, review_col, byte_limit, delimiter=delimiter, pk=pk
             )
         results['byte_validation'] = 'done'
 
@@ -216,9 +216,10 @@ class Postprocessor:
         columns: dict,
         limits: dict,
         comma_cols: set,
+        pk: str = None,
     ) -> None:
         """Step 2.1: 바이트 검증 & 절삭만 실행."""
-        self.byte_validator.validate_and_fix(table, columns, limits, comma_cols)
+        self.byte_validator.validate_and_fix(table, columns, limits, comma_cols, pk=pk)
 
     def step_korean_normalize(
         self,
