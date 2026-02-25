@@ -16,13 +16,13 @@ Usage:
     python pipeline.py --baseymd 202601 \\
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용" \\
-        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 
     # Step 0 스킵 (이미 복사된 테이블 사용)
     python pipeline.py --baseymd 202601 --steps 1 2 3 \\
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용" \\
-        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 """
 
 import argparse
@@ -30,6 +30,7 @@ import importlib.util
 import logging
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # 프로젝트 루트
@@ -51,6 +52,27 @@ logger = logging.getLogger(__name__)
 # DB 스키마 기본값
 SOURCE_DB = "merchant_mart"
 DEST_DB = "merchant_store"
+
+
+# ============================================================
+# 병렬 실행 헬퍼 (각 스레드에서 별도 DB 연결 사용)
+# ============================================================
+def _copy_with_own_db(table_name: str, source_db: str, dest_db: str):
+    """테이블 복사를 별도 NcpDB 연결로 실행."""
+    with NcpDB() as own_db:
+        step_copy_tables(own_db, table_name, source_db, dest_db)
+
+
+def _run_with_own_db(step_fn, table: str, **kwargs):
+    """후처리 step 함수를 별도 NcpDB 연결로 실행."""
+    with NcpDB() as own_db:
+        return step_fn(own_db, table, **kwargs)
+
+
+def _export_with_own_db(export_fn, baseymd, output_dir, **kwargs):
+    """TXT 내보내기 함수를 별도 NcpDB 연결로 실행."""
+    with NcpDB() as own_db:
+        return export_fn(own_db, baseymd, output_dir, **kwargs)
 
 
 # ============================================================
@@ -84,23 +106,25 @@ def step_copy_tables(db: NcpDB, table_name: str,
     logger.info(f"  {src} → {dst} 복사 중...")
     db.update(f"CREATE TABLE {dst} AS SELECT * FROM {src}")
 
-    # 행 수 확인
-    df = db.execute(f"SELECT COUNT(*) AS cnt FROM {dst}")
-    cnt = df.iloc[0, 0]
-    logger.info(f"  복사 완료: {cnt:,}건")
+    logger.info(f"  복사 완료: {dst}")
 
 
 def step_copy(db: NcpDB, common_table: str, review_table: str | None,
               source_db: str = SOURCE_DB, dest_db: str = DEST_DB,
               common: bool = True, review: bool = True) -> None:
-    """Step 0: merchant_mart → merchant_store 테이블 복사"""
+    """Step 0: merchant_mart → merchant_store 테이블 복사 (병렬)"""
     logger.info("Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)")
 
-    if common:
-        step_copy_tables(db, common_table, source_db, dest_db)
-
-    if review and review_table:
-        step_copy_tables(db, review_table, source_db, dest_db)
+    futures = {}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        if common:
+            futures[ex.submit(_copy_with_own_db, common_table, source_db, dest_db)] = "공통정보"
+        if review and review_table:
+            futures[ex.submit(_copy_with_own_db, review_table, source_db, dest_db)] = "평가정보"
+        for f in as_completed(futures):
+            label = futures[f]
+            f.result()
+            logger.info(f"  {label} 복사 완료")
 
 
 # ============================================================
@@ -278,12 +302,27 @@ def step_postprocess_review(db: NcpDB, review_table: str,
 
 
 # ============================================================
+# Step 2.5: 카테고리코드 검증 (DB 수정 없음, 리포트만)
+# ============================================================
+def step_validate_category(db: NcpDB, common_table: str,
+                           category_csv: str,
+                           output_dir: str = "./reports") -> dict:
+    """카테고리코드 정합성 검증 (읽기 전용)."""
+    logger.info("Step 2.5: 카테고리코드 검증")
+
+    from max_byte.category_validator import CategoryValidator
+
+    validator = CategoryValidator(db, category_csv)
+    return validator.validate(common_table, output_dir)
+
+
+# ============================================================
 # Step 3: TXT/Excel 전달 파일 생성
 # ============================================================
 def step_export(db: NcpDB, baseymd: str,
                 common_table: str | None = None,
                 review_table: str | None = None,
-                output_dir: str = "./data/KB국민카드",
+                output_dir: str = "./output/KB국민카드",
                 common: bool = True, review: bool = True,
                 export_split: bool = True, export_excel: bool = False) -> None:
     """txt 모듈로 공통정보/평가정보 TXT 내보내기 (dest DB 테이블 대상)"""
@@ -295,25 +334,37 @@ def step_export(db: NcpDB, baseymd: str,
     txt_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(txt_mod)
 
-    if common and common_table:
-        logger.info(f"  공통정보 TXT 내보내기 (소스: {common_table})")
-        txt_mod.process_common_data(
-            db, baseymd, output_dir,
-            table=common_table,
-            export_single=True,
-            export_split_txt_flag=export_split,
-            export_excel=export_excel,
-        )
+    # 공통/평가 TXT 병렬 내보내기 (각각 별도 DB 연결)
+    futures = {}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        if common and common_table:
+            logger.info(f"  공통정보 TXT 내보내기 (소스: {common_table})")
+            futures[ex.submit(
+                _export_with_own_db,
+                txt_mod.process_common_data,
+                baseymd, output_dir,
+                table=common_table,
+                export_single=True,
+                export_split_txt_flag=export_split,
+                export_excel=export_excel,
+            )] = "공통정보"
 
-    if review and review_table:
-        logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
-        txt_mod.process_review_data(
-            db, baseymd, output_dir,
-            table=review_table,
-            export_single=True,
-            export_split_txt_flag=export_split,
-            export_excel=export_excel,
-        )
+        if review and review_table:
+            logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
+            futures[ex.submit(
+                _export_with_own_db,
+                txt_mod.process_review_data,
+                baseymd, output_dir,
+                table=review_table,
+                export_single=True,
+                export_split_txt_flag=export_split,
+                export_excel=export_excel,
+            )] = "평가정보"
+
+        for f in as_completed(futures):
+            label = futures[f]
+            f.result()
+            logger.info(f"  {label} TXT 완료")
 
 
 # ============================================================
@@ -325,9 +376,10 @@ def run_pipeline(
     review_table: str = None,
     steps: list[int] = None,
     rule_file: str = None,
+    category_csv: str = None,
     source_db: str = SOURCE_DB,
     dest_db: str = DEST_DB,
-    output_dir: str = "./data/KB국민카드",
+    output_dir: str = "./output/KB국민카드",
     chunk_size: int = 10000,
     num_workers: int = 8,
     common: bool = True,
@@ -345,6 +397,7 @@ def run_pipeline(
         review_table: 테이블명 (스키마 제외)
         steps: 실행할 단계 리스트 (기본: [0,1,2,3] 전체)
         rule_file: 마케팅신업종 룰 파일 경로 (Step 1 필요)
+        category_csv: 카테고리 마스터 CSV 경로 (Step 2.5 검증용)
         source_db: 원본 DB (기본: merchant_mart)
         dest_db: 대상 DB (기본: merchant_store)
         output_dir: TXT 출력 디렉토리
@@ -390,19 +443,26 @@ def run_pipeline(
             step_marketing(db, rule_file, dest_common, chunk_size, num_workers)
             logger.info(f"  Step 1 완료 ({time.time() - t:.1f}s)")
 
-        # Step 2: 후처리 (dest 테이블 대상)
+        # Step 2: 후처리 (dest 테이블 대상) — 공통/평가 병렬 실행 (각각 별도 DB 연결)
         if 2 in steps:
-            # 2-a: 공통정보
-            if common:
-                t = time.time()
-                step_postprocess_common(db, dest_common)
-                logger.info(f"  Step 2-a 완료 ({time.time() - t:.1f}s)")
+            t = time.time()
+            futures = {}
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                if common:
+                    futures[ex.submit(_run_with_own_db, step_postprocess_common, dest_common)] = "2-a"
+                if review and dest_review:
+                    futures[ex.submit(_run_with_own_db, step_postprocess_review, dest_review)] = "2-b"
+                for f in as_completed(futures):
+                    label = futures[f]
+                    f.result()  # 예외 전파
+                    logger.info(f"  Step {label} 완료 ({time.time() - t:.1f}s)")
+            logger.info(f"  Step 2 전체 완료 ({time.time() - t:.1f}s)")
 
-            # 2-b: 평가정보
-            if review and dest_review:
-                t = time.time()
-                step_postprocess_review(db, dest_review)
-                logger.info(f"  Step 2-b 완료 ({time.time() - t:.1f}s)")
+        # Step 2.5: 카테고리코드 검증 (공통정보만, DB 수정 없음)
+        if 2 in steps and common and category_csv:
+            t = time.time()
+            step_validate_category(db, dest_common, category_csv)
+            logger.info(f"  Step 2.5 완료 ({time.time() - t:.1f}s)")
 
         # Step 3: TXT 내보내기 (dest 테이블 대상)
         if 3 in steps:
@@ -430,13 +490,13 @@ def main():
     python pipeline.py --baseymd 202601 \\
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용" \\
-        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 
     # Step 0 스킵 (이미 복사된 테이블에서 매핑부터)
     python pipeline.py --baseymd 202601 --steps 1 2 3 \\
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용" \\
-        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 
     # 후처리 + 내보내기만
     python pipeline.py --baseymd 202601 --steps 2 3 \\
@@ -446,7 +506,7 @@ def main():
     # 공통정보만
     python pipeline.py --baseymd 202601 \\
         --common-table "kb_왓섭_공통정보_2월전달용" --common-only \\
-        --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
         """,
     )
 
@@ -459,11 +519,13 @@ def main():
                         help="실행할 단계 (기본: 0 1 2 3)")
     parser.add_argument("--rule-file", default=None,
                         help="마케팅신업종 룰 파일 경로 (Step 1 필요)")
+    parser.add_argument("--category-csv", default=None,
+                        help="카테고리 마스터 CSV 경로 (Step 2.5 검증용)")
     parser.add_argument("--source-db", default=SOURCE_DB,
                         help=f"원본 DB (기본: {SOURCE_DB})")
     parser.add_argument("--dest-db", default=DEST_DB,
                         help=f"대상 DB (기본: {DEST_DB})")
-    parser.add_argument("--output-dir", default="./data/KB국민카드",
+    parser.add_argument("--output-dir", default="./output/KB국민카드",
                         help="TXT 출력 디렉토리")
     parser.add_argument("--chunk-size", type=int, default=10000,
                         help="Step 1 청크 크기 (기본: 10000)")
@@ -486,6 +548,7 @@ def main():
             review_table=args.review_table,
             steps=args.steps,
             rule_file=args.rule_file,
+            category_csv=args.category_csv,
             source_db=args.source_db,
             dest_db=args.dest_db,
             output_dir=args.output_dir,

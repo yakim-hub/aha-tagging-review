@@ -54,8 +54,86 @@ class DataCleaner:
     - DML → affected rows (int) 반환
     """
 
+    # 폐업여부=1일 때 NULL 처리하지 않고 유지하는 컬럼 목록
+    KEEP_ON_CLOSED = frozenset({
+        "기준년월",
+        "가맹점번호",
+        "가맹점번호_num",
+        "가맹점업종코드",
+        "왓섭_가맹점명",
+        "왓섭_브랜드_여부",
+        "왓섭_직영_여부",
+        "KB왓섭매핑여부",
+        "폐업여부",
+        "왓섭KB가맹점매핑정확도등급",
+    })
+
     def __init__(self, db):
         self.db = db
+
+    # ------------------------------------------------------------------
+    # 폐업 가맹점 NULL 처리
+    # ------------------------------------------------------------------
+
+    def nullify_closed(self, table: str) -> int:
+        """폐업여부=1인 행의 상세정보 컬럼을 NULL 처리.
+
+        KEEP_ON_CLOSED에 정의된 식별/상태 컬럼만 유지하고,
+        나머지 모든 컬럼을 NULL로 설정.
+
+        Args:
+            table: 대상 테이블명
+
+        Returns:
+            NULL 처리된 행 수
+        """
+        print("\n[폐업 NULL 처리] 폐업여부=1 상세정보 NULL 처리...")
+
+        # 폐업 건수 확인
+        cnt_df = self.db.execute(
+            f"SELECT COUNT(*) AS cnt FROM {table} WHERE `폐업여부` = '1'"
+        )
+        closed_count = int(cnt_df['cnt'].iloc[0])
+        print(f"   폐업여부=1: {closed_count:,}건")
+
+        if closed_count == 0:
+            print("   ✅ 폐업 가맹점 없음")
+            return 0
+
+        # 테이블의 전체 컬럼 조회
+        schema_table = table.split('.')
+        if len(schema_table) == 2:
+            schema, tbl = schema_table
+            col_query = (
+                f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+                f"WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{tbl}' "
+                f"ORDER BY ORDINAL_POSITION"
+            )
+        else:
+            col_query = (
+                f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+                f"WHERE TABLE_NAME = '{table}' "
+                f"ORDER BY ORDINAL_POSITION"
+            )
+        col_df = self.db.execute(col_query)
+        all_columns = col_df['COLUMN_NAME'].tolist()
+
+        # NULL 처리 대상 컬럼 = 전체 - 유지 컬럼
+        null_columns = [c for c in all_columns if c not in self.KEEP_ON_CLOSED]
+
+        if not null_columns:
+            print("   ✅ NULL 처리 대상 컬럼 없음")
+            return 0
+
+        # 단일 UPDATE로 처리
+        set_clauses = ", ".join(f"`{c}` = NULL" for c in null_columns)
+        affected = self.db.execute(
+            f"UPDATE {table} SET {set_clauses} WHERE `폐업여부` = '1'"
+        )
+
+        print(f"   NULL 처리 컬럼: {len(null_columns)}개")
+        print(f"   ✅ {affected:,}건 처리 완료")
+        return affected
 
     # ------------------------------------------------------------------
     # 통합 워크플로우 (원본 파이프라인 호환)

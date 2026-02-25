@@ -15,6 +15,7 @@ from .byte_validator import ByteValidator, TruncateStrategy
 from .korean_normalizer import KoreanNormalizer
 from .data_cleaner import DataCleaner, CleanResult
 from .postprocessor import Postprocessor
+from .category_validator import CategoryValidator
 
 __all__ = [
     "ByteValidator",
@@ -23,4 +24,5 @@ __all__ = [
     "DataCleaner",
     "CleanResult",
     "Postprocessor",
+    "CategoryValidator",
 ]

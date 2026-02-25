@@ -11,7 +11,7 @@ KB 마케팅신업종 분류체계를 왓섭 카테고리에 매핑하는 모듈
 # pipeline.py Step 1에서 자동 실행
 uv run python pipeline.py --baseymd 202601 \
     --common-table "kb_왓섭_공통정보_2월전달용" \
-    --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+    --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 ```
 
 원본 매핑 엑셀(카테고리매핑_취합본 시트)을 전달하면 자동으로 `rule_converter`가 실행되어 워커 호환 형식(`마케팅신업종룰` 시트)으로 변환합니다.
@@ -21,7 +21,7 @@ uv run python pipeline.py --baseymd 202601 \
 ```bash
 # CLI로 직접 실행
 uv run python kb_new_marketing/main.py \
-    -r "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx" \
+    -r "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx" \
     -t "merchant_store.kb_왓섭_공통정보_2월전달용"
 
 # 옵션
@@ -35,7 +35,7 @@ uv run python kb_new_marketing/main.py \
 
 ```bash
 cd kb_new_marketing
-python -m rule_converter "[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+python -m rule_converter "../input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 # → *_converted.xlsx 생성
 ```
 

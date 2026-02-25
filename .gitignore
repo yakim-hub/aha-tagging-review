@@ -15,8 +15,9 @@ wheels/
 # OS files
 .DS_Store
 
-# Data files (large)
-data/
+# Output files (large, generated)
+output/
+reports/
 
 # Serena
 .serena/

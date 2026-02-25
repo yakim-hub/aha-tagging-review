@@ -28,6 +28,10 @@
 #    │       │
 #    │       └── 7️⃣ update_database_in_batches()  [임시테이블 + UPDATE JOIN]
 #    │
+#    ├── [Step 3.5: 미매칭 폴백 처리]
+#    │       │
+#    │       └── _apply_fallback_mappings()  [룰 미매칭 가맹점에 폴백 매핑 적용]
+#    │
 #    ├── [Step 5: 변경 내역 분석]
 #    │       │
 #    │       └── 8️⃣ analyze_changes()  [기존값 vs 신규값 비교, 변경건 추출]
@@ -603,6 +607,96 @@ def apply_rules_optimized(chunk_data):
 
 
 # ============================================================
+# 폴백 매핑 테이블 (룰 미매칭 왓섭 카테고리 → 마케팅신업종)
+# ============================================================
+# 외부 CSV 파일에서 로드 (input/fallback_mappings.csv)
+# CSV 컬럼: 왓섭_대분류, 왓섭_중분류, 왓섭_소분류,
+#           마케팅신업종대분류, 마케팅신업종중분류, 마케팅신업종세분류, 마케팅신업종세세분류, 마케팅신업종세세코드
+_FALLBACK_CSV = Path(__file__).resolve().parent.parent / 'input' / 'fallback_mappings.csv'
+
+
+def _load_fallback_mappings():
+    """fallback_mappings.csv에서 폴백 매핑 테이블을 로드.
+
+    Returns:
+        dict: {(대분류, 중분류, 소분류): (마케팅대, 마케팅중, 마케팅세, 마케팅세세, 코드)}
+    """
+    if not _FALLBACK_CSV.exists():
+        logger.warning(f"폴백 매핑 파일 없음: {_FALLBACK_CSV}")
+        return {}
+
+    df = pd.read_csv(_FALLBACK_CSV)
+    mappings = {}
+    for _, row in df.iterrows():
+        key = (row['왓섭_대분류'], row['왓섭_중분류'], row['왓섭_소분류'])
+        val = (
+            row['마케팅신업종대분류'],
+            row['마케팅신업종중분류'],
+            row['마케팅신업종세분류'] if pd.notna(row['마케팅신업종세분류']) else None,
+            row['마케팅신업종세세분류'],
+            row['마케팅신업종세세코드'],
+        )
+        mappings[key] = val
+    logger.info(f"폴백 매핑 로드: {len(mappings)}건 ({_FALLBACK_CSV.name})")
+    return mappings
+
+
+def _apply_fallback_mappings(df_merchants, matched_pks):
+    """룰 미매칭 가맹점에 폴백 매핑을 적용.
+
+    Args:
+        df_merchants: 전체 대상 가맹점 DataFrame
+        matched_pks: 이미 매칭된 가맹점번호 set
+
+    Returns:
+        (fallback_mappings, unmatched_df)
+        - fallback_mappings: 폴백 매핑 결과 리스트 (all_mappings에 추가할 형식)
+        - unmatched_df: 폴백으로도 처리 안 된 미매칭 DataFrame (리포트용)
+    """
+    fallback_table = _load_fallback_mappings()
+
+    # 미매칭 가맹점 필터링
+    unmatched_mask = ~df_merchants['가맹점번호'].isin(matched_pks)
+    df_unmatched = df_merchants[unmatched_mask]
+
+    if df_unmatched.empty:
+        return [], pd.DataFrame()
+
+    fallback_mappings = []
+    still_unmatched_idx = []
+
+    for idx, row in df_unmatched.iterrows():
+        cat_key = (
+            row.get('왓섭_대분류_카테고리명'),
+            row.get('왓섭_중분류_카테고리명'),
+            row.get('왓섭_소분류_카테고리명'),
+        )
+        fb = fallback_table.get(cat_key)
+        if fb:
+            fallback_mappings.append({
+                '가맹점번호': row['가맹점번호'],
+                '가맹점명': row.get('가맹점명'),
+                '가맹점업종코드': row.get('가맹점업종코드'),
+                '왓섭_대분류_카테고리명': row.get('왓섭_대분류_카테고리명'),
+                '왓섭_중분류_카테고리명': row.get('왓섭_중분류_카테고리명'),
+                '왓섭_소분류_카테고리명': row.get('왓섭_소분류_카테고리명'),
+                '왓섭_세분류_카테고리명': row.get('왓섭_세분류_카테고리명'),
+                '왓섭_세세분류_카테고리명': row.get('왓섭_세세분류_카테고리명'),
+                '마케팅신업종대분류구분명': fb[0],
+                '마케팅신업종중분류구분명': fb[1],
+                '마케팅신업종세분류구분명': fb[2],
+                '마케팅신업종세세분류구분명': fb[3],
+                '마케팅신업종세세분류구분코드': fb[4],
+                '적용된_룰ID': 'FALLBACK',
+            })
+        else:
+            still_unmatched_idx.append(idx)
+
+    still_unmatched_df = df_unmatched.loc[still_unmatched_idx] if still_unmatched_idx else pd.DataFrame()
+    return fallback_mappings, still_unmatched_df
+
+
+# ============================================================
 # 보조 함수 2: nan_to_none
 # ============================================================
 def nan_to_none(value):
@@ -1079,6 +1173,38 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
             all_mappings.extend(result)
 
     logger.info(f"매핑 완료: {len(all_mappings):,}건 매칭됨")
+
+    # ========================================================
+    # Step 3.5: 미매칭 폴백 처리
+    # ========================================================
+    matched_pks = {m['가맹점번호'] for m in all_mappings}
+    unmatched_count = len(df_merchants) - len(matched_pks)
+
+    if unmatched_count > 0:
+        logger.info(f"미매칭 {unmatched_count:,}건 → 폴백 매핑 적용 중...")
+        fallback_results, still_unmatched_df = _apply_fallback_mappings(df_merchants, matched_pks)
+
+        if fallback_results:
+            all_mappings.extend(fallback_results)
+            logger.info(f"  폴백 매핑 완료: {len(fallback_results):,}건 추가")
+
+        if not still_unmatched_df.empty:
+            logger.warning(f"  폴백 후에도 미매칭: {len(still_unmatched_df):,}건")
+            # 미매칭 리포트 Excel 저장 (사무직 전달용)
+            report_path = Path(__file__).resolve().parent.parent / 'reports' / '미매칭_가맹점_리포트.xlsx'
+            report_cols = ['가맹점번호', '가맹점명', '가맹점업종코드',
+                           '왓섭_대분류_카테고리명', '왓섭_중분류_카테고리명',
+                           '왓섭_소분류_카테고리명', '왓섭_세분류_카테고리명',
+                           '왓섭_세세분류_카테고리명']
+            available_cols = [c for c in report_cols if c in still_unmatched_df.columns]
+            still_unmatched_df[available_cols].to_excel(report_path, index=False)
+            logger.info(f"  미매칭 리포트 저장: {report_path}")
+        else:
+            logger.info("  폴백 처리 후 미매칭 0건 — 전체 매핑 완료!")
+    else:
+        logger.info("미매칭 0건 — 전체 매핑 완료!")
+
+    logger.info(f"최종 매핑: {len(all_mappings):,}건 / 대상 {len(df_merchants):,}건")
 
     # ========================================================
     # Step 4: DB 업데이트

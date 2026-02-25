@@ -90,6 +90,12 @@ class Postprocessor:
         start = time.time()
         results = {}
 
+        # Step 2.0: 폐업 가맹점 NULL 처리
+        print(f"\n{'─'*70}")
+        print(f"📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
+        print(f"{'─'*70}")
+        results['closed_nullified'] = self.cleaner.nullify_closed(table)
+
         # Step 2.1: 바이트 검증 & 절삭
         print(f"\n{'─'*70}")
         print(f"📌 Step 2.1: 바이트 검증 & 절삭")

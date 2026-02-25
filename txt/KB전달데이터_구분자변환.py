@@ -283,66 +283,80 @@ def export_split_excel(df: pd.DataFrame, base_filename: str, data_type: str,
 
 
 def _stream_export(db: NcpDB, query: str, dat_path: str, base_path: str,
-                   data_type: str, chunk_size: int = 200_000):
-    """청크 단위로 DB에서 읽으면서 바로 TXT 파일에 기록 (스트리밍).
+                   data_type: str, chunk_size: int = 200_000,
+                   max_split_mb: int = 450):
+    """청크 단위로 DB에서 읽으면서 .dat + 분할 TXT 동시 기록 (스트리밍).
 
     한 번에 전체 DataFrame을 메모리에 올리지 않고, 청크 단위로 읽어서
-    .dat 파일에 append. 완료 후 분할 TXT를 생성.
+    .dat 파일과 분할 TXT를 한 패스로 동시 생성. 파일 재읽기 없음.
+
+    최적화:
+    - 청크 단위 벡터화 encode로 바이트 크기 계산 (라인별 encode 제거)
+    - 분할 지점 간 세그먼트를 join 후 일괄 write (라인별 write 제거)
+    - os.path.getsize 제거 → part_size 변수로 추적
     """
     from sqlalchemy import text as sa_text
 
     logger.info(f"DB에서 {data_type} 스트리밍 로드 시작...")
 
+    max_split_size = max_split_mb * 1024 * 1024
     total_rows = 0
+    part_idx = 1
+    part_size = 0
+
     with db._engine.connect() as conn:
         chunks = pd.read_sql(sa_text(query), conn, chunksize=chunk_size)
 
-        with open(dat_path, 'w', encoding='utf-8-sig') as f:
-            for i, chunk_df in enumerate(chunks):
-                rows = _build_delimited_series(chunk_df)
-                f.write('\n'.join(rows) + '\n')
-                total_rows += len(chunk_df)
-                logger.info(f"  {data_type} 청크 {i+1}: {total_rows:,}행 처리")
+        with open(dat_path, 'w', encoding='utf-8-sig') as dat_f:
+            part_path = f"{base_path}_part{part_idx}.txt"
+            part_f = open(part_path, 'w', encoding='utf-8-sig')
 
-    logger.info(f"{data_type} 단일 TXT 완료: {dat_path} ({total_rows:,}행)")
+            try:
+                for i, chunk_df in enumerate(chunks):
+                    rows = _build_delimited_series(chunk_df)
 
-    # 분할 TXT 생성 (단일 .dat 파일 기준 450MB 분할)
-    _split_file(dat_path, base_path, data_type)
+                    # 벡터화: 청크 전체의 바이트 크기를 한번에 계산 (+1 = \n)
+                    byte_sizes = rows.str.encode('utf-8').str.len() + 1
+
+                    # numpy 배열로 추출 (인덱싱 속도 향상)
+                    arr_rows = rows.values
+                    arr_bytes = byte_sizes.values
+                    seg_start = 0
+
+                    for j in range(len(arr_rows)):
+                        if part_size + arr_bytes[j] > max_split_size and part_size > 0:
+                            # 현재 세그먼트를 일괄 write
+                            if seg_start < j:
+                                block = '\n'.join(arr_rows[seg_start:j]) + '\n'
+                                dat_f.write(block)
+                                part_f.write(block)
+
+                            # 분할 파일 로테이션
+                            part_f.close()
+                            logger.info(f"  {part_path} ({part_size / (1024*1024):.1f}MB)")
+                            part_idx += 1
+                            part_path = f"{base_path}_part{part_idx}.txt"
+                            part_f = open(part_path, 'w', encoding='utf-8-sig')
+                            part_size = 0
+                            seg_start = j
+
+                        part_size += arr_bytes[j]
+
+                    # 남은 세그먼트 일괄 write
+                    if seg_start < len(arr_rows):
+                        block = '\n'.join(arr_rows[seg_start:]) + '\n'
+                        dat_f.write(block)
+                        part_f.write(block)
+
+                    total_rows += len(chunk_df)
+                    logger.info(f"  {data_type} 청크 {i+1}: {total_rows:,}행 처리")
+            finally:
+                part_f.close()
+
+    logger.info(f"  {part_path} ({part_size / (1024*1024):.1f}MB)")
+    logger.info(f"{data_type} 완료: {dat_path} ({total_rows:,}행, {part_idx}개 분할)")
 
     return total_rows
-
-
-def _split_file(dat_path: str, base_path: str, data_type: str,
-                max_size_mb: int = 450):
-    """이미 생성된 .dat 파일을 450MB 단위로 분할."""
-    logger.info(f"{data_type} 분할 TXT 파일 생성 시작")
-
-    max_size = max_size_mb * 1024 * 1024
-    part_idx = 1
-    current_size = 0
-
-    current_file = f"{base_path}_part{part_idx}.txt"
-    out = open(current_file, 'w', encoding='utf-8-sig')
-
-    with open(dat_path, 'r', encoding='utf-8-sig') as f:
-        for line in f:
-            line_bytes = len(line.encode('utf-8'))
-            if current_size + line_bytes > max_size and current_size > 0:
-                out.close()
-                file_size = os.path.getsize(current_file)
-                logger.info(f"{current_file} 생성 완료 (크기: {file_size / (1024*1024):.2f}MB)")
-                part_idx += 1
-                current_file = f"{base_path}_part{part_idx}.txt"
-                out = open(current_file, 'w', encoding='utf-8-sig')
-                current_size = 0
-
-            out.write(line)
-            current_size += line_bytes
-
-    out.close()
-    file_size = os.path.getsize(current_file)
-    logger.info(f"{current_file} 생성 완료 (크기: {file_size / (1024*1024):.2f}MB)")
-    logger.info(f"{data_type} 분할 TXT 파일 생성 완료")
 
 
 def process_common_data(db: NcpDB, baseymd: str, output_dir: str,
@@ -401,8 +415,8 @@ def main():
     parser.add_argument(
         '--output-dir',
         type=str,
-        default='./data/KB국민카드',
-        help='출력 디렉토리 (기본값: ../data/KB국민카드)'
+        default='./output/KB국민카드',
+        help='출력 디렉토리 (기본값: ./output/KB국민카드)'
     )
     parser.add_argument(
         '--no-single-txt',

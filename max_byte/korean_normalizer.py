@@ -124,7 +124,7 @@ class KoreanNormalizer:
             mask = df[column].notna()
             df['_nfc'] = df[column]
             df.loc[mask, '_nfc'] = df.loc[mask, column].apply(
-                unicodedata.normalize, args=('NFC',)
+                lambda x: unicodedata.normalize('NFC', x)
             )
 
             # 단일 연결 + 단일 UPDATE JOIN으로 벌크 반영

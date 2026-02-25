@@ -38,7 +38,7 @@ merchant_mart (원본 DB, 읽기 전용)
 └─────────────────────────────────────────────────┘
        │
        ▼
-  data/KB국민카드/
+  output/KB국민카드/
     DAA_M_TMDAAUH01_WASB_001_YYYYMM.dat  (평가정보)
     DAA_M_TMDAAUH02_WASB_001_YYYYMM.dat  (공통정보)
     *_part{N}.txt                         (450MB 분할)
@@ -53,31 +53,35 @@ mart_v2/
 ├── pyproject.toml              # 프로젝트 설정 및 의존성
 ├── .env                        # DB 접속 정보 (git 미추적)
 │
+├── input/                      # 인풋 데이터 (사람이 준비)
+│   ├── ws_categories_*.csv            # 카테고리 마스터 CSV
+│   ├── fallback_mappings.csv          # 폴백 매핑 설정
+│   └── [매핑문서].xlsx                # 마케팅신업종 룰 파일
+│
+├── output/                     # 전달 데이터 (KB 전달용, git 미추적)
+│   └── KB국민카드/                     # .dat + _part*.txt
+│
+├── reports/                    # 리포트 (확인용, git 미추적)
+│   ├── 미매칭_가맹점_리포트.xlsx        # Step 1 미매칭 리포트
+│   └── 카테고리코드_검증_리포트.xlsx    # Step 2.5 검증 리포트
+│
 ├── kb_new_marketing/           # Step 1: 마케팅신업종 카테고리 매핑
 │   ├── main.py                        # 단독 실행용 CLI 오케스트레이터
 │   ├── KB마케팅신업종_매칭_worker.py     # 매핑 워커 (멀티프로세싱)
 │   ├── apply_keywords.py              # 키워드 포함/제외 매칭 로직
 │   ├── convert_rule_excel.py          # 레거시 변환 스크립트
-│   ├── rule_converter/                # 매핑 엑셀 → 워커 호환 형식 변환 패키지
-│   │   ├── __init__.py                #   convert() 함수 노출
-│   │   ├── __main__.py                #   CLI 진입점
-│   │   ├── converter.py               #   변환 오케스트레이션
-│   │   ├── parsers.py                 #   셀 텍스트 파싱 (업종코드, 카테고리, 키워드)
-│   │   └── lookup.py                  #   마케팅신업종 코드 룩업 테이블
-│   └── *.xlsx                         # 매핑 문서 (원본/변환본)
+│   └── rule_converter/                # 매핑 엑셀 → 워커 호환 형식 변환 패키지
 │
 ├── max_byte/                   # Step 2: 데이터 후처리 모듈
 │   ├── __init__.py                    # Postprocessor, ByteValidator 등 노출
-│   ├── postprocessor.py               # 후처리 파사드 (2.1→2.2→2.3 오케스트레이션)
+│   ├── postprocessor.py               # 후처리 파사드 (2.0→2.1→2.2→2.3 오케스트레이션)
 │   ├── byte_validator.py              # 바이트 검증 & 절삭 (3가지 전략)
 │   ├── korean_normalizer.py           # 한글 NFD→NFC 정규화 + 독립자모 NULL
-│   └── data_cleaner.py               # 데이터 품질 정제 (통합 UPDATE 최적화)
+│   ├── data_cleaner.py               # 데이터 품질 정제 + 폐업 NULL 처리
+│   └── category_validator.py          # 카테고리코드 정합성 검증 (Step 2.5)
 │
 ├── txt/                        # Step 3: 전달 파일 생성
 │   └── KB전달데이터_구분자변환.py        # |==| 구분자 TXT 스트리밍 내보내기
-│
-└── data/                       # 출력 디렉토리 (git 미추적)
-    └── KB국민카드/                     # 전달 TXT/Excel 파일
 ```
 
 ## 환경 설정
@@ -112,7 +116,7 @@ NCP_PASSWORD=<비밀번호>
 uv run python pipeline.py --baseymd 202601 \
     --common-table "kb_왓섭_공통정보_2월전달용" \
     --review-table "kb_왓섭_평가정보_2월전달용" \
-    --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+    --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 ```
 
 ### 특정 단계만 실행
@@ -122,7 +126,7 @@ uv run python pipeline.py --baseymd 202601 \
 uv run python pipeline.py --baseymd 202601 --steps 1 2 3 \
     --common-table "kb_왓섭_공통정보_2월전달용" \
     --review-table "kb_왓섭_평가정보_2월전달용" \
-    --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+    --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 
 # 후처리 + 내보내기만 (Step 2, 3)
 uv run python pipeline.py --baseymd 202601 --steps 2 3 \
@@ -132,14 +136,14 @@ uv run python pipeline.py --baseymd 202601 --steps 2 3 \
 # 공통정보만
 uv run python pipeline.py --baseymd 202601 \
     --common-table "kb_왓섭_공통정보_2월전달용" --common-only \
-    --rule-file "kb_new_marketing/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+    --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 ```
 
 ### rule_converter 단독 실행
 
 ```bash
 cd kb_new_marketing
-python -m rule_converter "[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
+python -m rule_converter "../input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
 ```
 
 ### CLI 옵션
@@ -153,7 +157,8 @@ python -m rule_converter "[왓섭] KB 마케팅신업종 - 왓섭 카테고리 �
 | `--rule-file` | 매핑 룰 파일 경로 (Step 1 필요) | None |
 | `--source-db` | 원본 DB | merchant_mart |
 | `--dest-db` | 대상 DB | merchant_store |
-| `--output-dir` | TXT 출력 디렉토리 | ./data/KB국민카드 |
+| `--output-dir` | TXT 출력 디렉토리 | ./output/KB국민카드 |
+| `--category-csv` | 카테고리 마스터 CSV (Step 2.5) | None |
 | `--chunk-size` | Step 1 DB 조회 청크 크기 | 10000 |
 | `--workers` | Step 1 멀티프로세싱 워커 수 | 8 |
 | `--common-only` | 공통정보만 처리 | false |
