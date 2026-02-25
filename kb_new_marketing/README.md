@@ -96,11 +96,24 @@ UPDATE 컬럼이 없으면 `VARCHAR(100)` 타입으로 자동 생성합니다.
     ▼
 KB마케팅신업종_매칭_worker.py
     │
-    ├─ 룰 파싱 (우선순위, 업종코드, 카테고리, 키워드)
-    ├─ DB 테이블 청크 로드 (chunk_size=10000)
-    ├─ 멀티프로세싱 매핑 (num_workers=8)
-    └─ DB UPDATE (5개 마케팅신업종 컬럼)
+    ├─ Step 1: 룰 파싱 (우선순위, 업종코드, 카테고리, 키워드)
+    ├─ Step 2: DB 테이블 청크 로드 (chunk_size=10000)
+    ├─ Step 3: 멀티프로세싱 매핑 (num_workers=8)
+    ├─ Step 3.5: 미매칭 → 폴백 매핑 (input/fallback_mappings.csv)
+    │             └─ 폴백으로도 미매칭 → reports/미매칭_가맹점_리포트.xlsx
+    ├─ Step 4: DB UPDATE (임시테이블 + UPDATE JOIN, batch=50000)
+    ├─ Step 5: 변경 내역 분석 (기존값 vs 신규값 비교)
+    └─ Step 6: 임시 테이블 정리 (temp_rule_updates, category_rule_* DROP)
 ```
+
+### 폴백 매핑
+
+룰 매칭이 안 된 가맹점에 대해 왓섭 카테고리(대/중/소분류) 기준으로 폴백 매핑을 적용합니다.
+
+- **소스**: `input/fallback_mappings.csv`
+- **키**: (왓섭_대분류, 왓섭_중분류, 왓섭_소분류)
+- **값**: 마케팅신업종 대/중/세/세세분류명 + 코드
+- 폴백으로도 매핑 안 된 건 → `reports/미매칭_가맹점_리포트.xlsx`로 저장
 
 ## 매핑 결과
 

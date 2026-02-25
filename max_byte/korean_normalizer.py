@@ -48,6 +48,7 @@ class KoreanNormalizer:
         table: str,
         column: str = "왓섭_대표메뉴명",
         pk: str = "가맹점번호",
+        null_jamo: bool = True,
     ) -> dict:
         """
         NFD→NFC 정규화 + 독립 자모 NULL 처리.
@@ -56,6 +57,8 @@ class KoreanNormalizer:
             table: 대상 테이블명
             column: 처리 대상 컬럼명
             pk: Primary Key 컬럼명 (CASE WHEN 배치 UPDATE에 사용)
+            null_jamo: 독립 자모(ㄱ-ㅎ, ㅏ-ㅣ) 포함 시 NULL 처리 여부.
+                       리뷰 등 긴 텍스트에서는 False로 설정해야 함.
 
         Returns:
             {"nfd_fixed": int, "jamo_nulled": int}
@@ -68,7 +71,11 @@ class KoreanNormalizer:
         start = time.time()
 
         nfd_count = self._fix_nfd(table, column, pk)
-        jamo_count = self._null_standalone_jamo(table, column)
+        jamo_count = 0
+        if null_jamo:
+            jamo_count = self._null_standalone_jamo(table, column)
+        else:
+            print("\n[Step 2] 독립 자모 NULL — 스킵 (null_jamo=False)")
 
         elapsed = time.time() - start
         total = nfd_count + jamo_count

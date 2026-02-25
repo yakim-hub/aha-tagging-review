@@ -165,6 +165,12 @@ class Postprocessor:
         start = time.time()
         results = {}
 
+        # Step 2.0: 폐업 가맹점 NULL 처리
+        print(f"\n{'─'*70}")
+        print(f"📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
+        print(f"{'─'*70}")
+        results['closed_nullified'] = self.cleaner.nullify_closed(table)
+
         # Step 2.1: 바이트 검증 & 절삭 (|::| 구분자 기준)
         print(f"\n{'─'*70}")
         print(f"📌 Step 2.1: 바이트 검증 & 절삭 ({review_col})")
@@ -181,7 +187,9 @@ class Postprocessor:
         print(f"\n{'─'*70}")
         print(f"📌 Step 2.2: 한글 NFD→NFC 정규화 ({review_col})")
         print(f"{'─'*70}")
-        results['normalization'] = self.normalizer.normalize(table, review_col, pk)
+        results['normalization'] = self.normalizer.normalize(
+            table, review_col, pk, null_jamo=False
+        )
 
         # Step 2.3: 데이터 품질 정제 (줄바꿈/빈문자열/TRIM)
         print(f"\n{'─'*70}")

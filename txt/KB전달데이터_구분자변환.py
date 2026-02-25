@@ -369,7 +369,7 @@ def process_common_data(db: NcpDB, baseymd: str, output_dir: str,
     query = _common_query(baseymd, tbl)
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    base_name = f"DAA_M_TMDAAUH01_WASB_001_{baseymd}"
+    base_name = f"DAA_M_TMDAAUH02_WASB_001_{baseymd}"
     base_path = os.path.join(output_dir, base_name)
 
     return _stream_export(db, query, f"{base_path}.dat", base_path, "공통정보")
@@ -385,7 +385,7 @@ def process_review_data(db: NcpDB, baseymd: str, output_dir: str,
     query = _review_query(baseymd, tbl)
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    base_name = f"DAA_M_TMDAAUH02_WASB_001_{baseymd}"
+    base_name = f"DAA_M_TMDAAUH01_WASB_001_{baseymd}"
     base_path = os.path.join(output_dir, base_name)
 
     return _stream_export(db, query, f"{base_path}.dat", base_path, "평가정보")
@@ -459,7 +459,9 @@ def main():
                 logger.info("=" * 60)
                 process_common_data(
                     db, args.baseymd, args.output_dir,
-                    export_single, export_split_txt_flag, export_excel
+                    export_single=export_single,
+                    export_split_txt_flag=export_split_txt_flag,
+                    export_excel=export_excel,
                 )
 
             # 평가정보 처리
@@ -469,7 +471,9 @@ def main():
                 logger.info("=" * 60)
                 process_review_data(
                     db, args.baseymd, args.output_dir,
-                    export_single, export_split_txt_flag, export_excel
+                    export_single=export_single,
+                    export_split_txt_flag=export_split_txt_flag,
+                    export_excel=export_excel,
                 )
 
             logger.info("=" * 60)

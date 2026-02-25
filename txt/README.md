@@ -26,8 +26,10 @@ uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --common
 uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --review
 
 # 출력 디렉토리 지정
-uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --output-dir ./data/KB국민카드
+uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --output-dir ./output/KB국민카드
 ```
+
+> **참고**: 단독 실행 시 테이블명은 코드 내 기본값을 사용합니다. 다른 테이블을 사용하려면 `pipeline.py`에서 호출하세요.
 
 ### CLI 옵션
 
@@ -36,7 +38,7 @@ uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --output
 | `--baseymd` | 기준년월 (필수, 예: 202601) | - |
 | `--common` | 공통정보만 처리 | 둘 다 처리 |
 | `--review` | 평가정보만 처리 | 둘 다 처리 |
-| `--output-dir` | 출력 디렉토리 | `./data/KB국민카드` |
+| `--output-dir` | 출력 디렉토리 | `./output/KB국민카드` |
 | `--no-single-txt` | 단일 .dat 파일 생성 안 함 | 생성 |
 | `--no-split-txt` | 분할 TXT 파일 생성 안 함 | 생성 |
 | `--excel` | 분할 Excel 파일 추가 생성 | 미생성 |
