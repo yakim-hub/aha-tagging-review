@@ -376,10 +376,10 @@ def load_and_process_rules(filepath, engine):
             logger.info(f"엑셀 파일 로드 완료: {len(df_rules)}행")
     except FileNotFoundError:
         logger.error(f"룰 파일 '{filepath}'을 찾을 수 없습니다.")
-        return None, None
+        return None, None, None
     except Exception as e:
         logger.error(f"룰 파일 로드 중 오류 발생: {e}")
-        return None, None
+        return None, None, None
 
     # --------------------------------------------------------
     # 2단계: DB에 룰 테이블 저장 (히스토리 관리)
@@ -388,21 +388,18 @@ def load_and_process_rules(filepath, engine):
     today_str = datetime.now().strftime('%Y%m%d')
     # 테이블명 생성 (예: category_rule_KB마케팅신업종_20260126)
     table_name = f'category_rule_KB마케팅신업종_{today_str}'
+    rule_table_full = f'merchant_stage.{table_name}'
 
     try:
-        logger.info(f"필터링된 룰을 DB 테이블 '{table_name}'에 업데이트합니다...")
-        # DB 연결
+        logger.info(f"필터링된 룰을 DB 테이블 '{rule_table_full}'에 업데이트합니다...")
         with engine.connect() as conn:
-            # to_sql: DataFrame을 DB 테이블로 저장
-            # if_exists='replace': 테이블이 있으면 삭제 후 재생성
-            # index=False: DataFrame 인덱스는 저장하지 않음
-            df_rules.to_sql(table_name, con=conn, if_exists='replace', index=False)
-            # 변경사항 확정
+            df_rules.to_sql(table_name, con=conn, schema='merchant_stage',
+                            if_exists='replace', index=False)
             conn.commit()
-        logger.info(f"DB 룰 테이블 '{table_name}' 총 {len(df_rules)}건 룰 업데이트 완료.")
+        logger.info(f"DB 룰 테이블 '{rule_table_full}' 총 {len(df_rules)}건 룰 업데이트 완료.")
     except Exception as e:
         logger.error(f"DB 룰 테이블 업데이트 중 오류 발생: {e}")
-        return None, None
+        return None, None, None
 
     # --------------------------------------------------------
     # 3단계: 룰 전처리 및 인덱싱
@@ -415,7 +412,7 @@ def load_and_process_rules(filepath, engine):
     # 룰 인덱싱 (카테고리별 그룹화)
     common_rules, category_rules = build_rule_index(processed_rules)
 
-    return common_rules, category_rules
+    return common_rules, category_rules, rule_table_full
 
 
 # ============================================================
@@ -857,20 +854,20 @@ def update_database_in_batches(mappings, pk_column_name, target_table, batch_siz
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
         """))
 
-    # executemany로 배치 INSERT (batch_size=5000)
+    # executemany로 배치 INSERT (단일 커넥션 + batch_size=50000)
     insert_stmt = text("""
         INSERT INTO merchant_stage.temp_rule_updates (pk, 대분류, 중분류, 세분류, 세세분류, 세세코드)
         VALUES (:pk, :cat1, :cat2, :cat3, :cat4, :cat5)
     """)
-    insert_batch_size = 5000
+    insert_batch_size = 50000
     insert_start = time.time()
-    for i in range(0, len(rows), insert_batch_size):
-        batch = rows[i:i + insert_batch_size]
-        params = [
-            {'pk': r[0], 'cat1': r[1], 'cat2': r[2], 'cat3': r[3], 'cat4': r[4], 'cat5': r[5]}
-            for r in batch
-        ]
-        with engine.begin() as conn:
+    with engine.begin() as conn:
+        for i in range(0, len(rows), insert_batch_size):
+            batch = rows[i:i + insert_batch_size]
+            params = [
+                {'pk': r[0], 'cat1': r[1], 'cat2': r[2], 'cat3': r[3], 'cat4': r[4], 'cat5': r[5]}
+                for r in batch
+            ]
             conn.execute(insert_stmt, params)
     insert_elapsed = time.time() - insert_start
     logger.info(f"  INSERT 완료: {len(rows):,}건 ({insert_elapsed:.1f}초)")
@@ -984,7 +981,7 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     logger.info("=" * 50)
 
     # 룰 파일을 로드하고 전처리/인덱싱
-    common_rules, category_rules = load_and_process_rules(rule_filepath, engine)
+    common_rules, category_rules, rule_table = load_and_process_rules(rule_filepath, engine)
 
     # 룰 로드 실패 시 종료
     if common_rules is None:
@@ -1008,46 +1005,37 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     existing_cols = set(df_cols['COLUMN_NAME'].tolist())
 
     if '왓섭_가맹점명' in existing_cols:
-        name_select = 'a.왓섭_가맹점명 as 가맹점명'
+        name_select = '왓섭_가맹점명 as 가맹점명'
     elif '가맹점명' in existing_cols:
-        name_select = 'a.가맹점명'
+        name_select = '가맹점명'
     else:
         logger.error("가맹점명 컬럼을 찾을 수 없습니다 (왓섭_가맹점명 또는 가맹점명)")
         return
 
     # SQL 쿼리 작성
-    # - a: 가맹점 테이블 (대상 테이블)
-    # - b: 카테고리 온톨로지 테이블 (왓섭 카테고리명 조회용)
+    # - 대상 테이블에서 직접 카테고리명 컬럼 조회 (온톨로지 JOIN 불필요)
     # - 기존 마케팅신업종 값도 함께 조회 (변경 내역 비교용)
     query = f"""
         SELECT
-            a.가맹점번호, {name_select}, a.가맹점업종코드, a.왓섭_카테고리코드,
-            b.왓섭_대분류_카테고리명, b.왓섭_중분류_카테고리명,
-            b.왓섭_소분류_카테고리명, b.왓섭_세분류_카테고리명, b.왓섭_세세분류_카테고리명,
-            -- 기존 마케팅신업종 값 (변경 내역 비교용, 접두어 '기존_' 추가)
-            a.마케팅신업종대분류구분명 as 기존_대분류,
-            a.마케팅신업종중분류구분명 as 기존_중분류,
-            a.마케팅신업종세분류구분명 as 기존_세분류,
-            a.마케팅신업종세세분류구분명 as 기존_세세분류,
-            a.마케팅신업종세세분류구분코드 as 기존_세세코드
-        FROM {target_table} a
-        LEFT JOIN (
-            SELECT
-                왓섭_카테고리코드,
-                왓섭_대분류_카테고리명, 왓섭_중분류_카테고리명, 왓섭_소분류_카테고리명,
-                왓섭_세분류_카테고리명, 왓섭_세세분류_카테고리명
-            FROM merchant_stage.category_ontology
-            WHERE 반영사항 != '삭제' OR 반영사항 IS NULL
-        ) b
-        ON a.왓섭_카테고리코드 = b.왓섭_카테고리코드
-        WHERE b.왓섭_대분류_카테고리명 IS NOT NULL
+            가맹점번호, {name_select}, 가맹점업종코드, 왓섭_카테고리코드,
+            왓섭_대분류_카테고리명, 왓섭_중분류_카테고리명,
+            왓섭_소분류_카테고리명, 왓섭_세분류_카테고리명, 왓섭_세세분류_카테고리명,
+            마케팅신업종대분류구분명 as 기존_대분류,
+            마케팅신업종중분류구분명 as 기존_중분류,
+            마케팅신업종세분류구분명 as 기존_세분류,
+            마케팅신업종세세분류구분명 as 기존_세세분류,
+            마케팅신업종세세분류구분코드 as 기존_세세코드
+        FROM {target_table}
+        WHERE 왓섭_대분류_카테고리명 IS NOT NULL
     """
 
     # DB에서 가맹점 데이터 조회
     with engine.connect() as conn:
+        total_cnt = pd.read_sql(text(f"SELECT COUNT(*) AS cnt FROM {target_table}"), conn)['cnt'].iloc[0]
         df_merchants = pd.read_sql(query, conn)
 
-    logger.info(f"가맹점 {len(df_merchants):,}건 로드 완료")
+    excluded = total_cnt - len(df_merchants)
+    logger.info(f"가맹점 로드 완료: 전체 {total_cnt:,}건 → 대상 {len(df_merchants):,}건 (카테고리 NULL 제외: {excluded:,}건)")
 
     # ========================================================
     # Step 3: 멀티프로세싱 매핑
@@ -1125,9 +1113,13 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     change_result = analyze_changes(df_merchants, mappings_for_analysis)
 
     # ========================================================
-    # Step 6: 완료
+    # Step 6: 임시 테이블 정리 및 완료
     # ========================================================
-    # 소요 시간 계산
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS merchant_stage.temp_rule_updates"))
+        conn.execute(text(f"DROP TABLE IF EXISTS {rule_table}"))
+    logger.info(f"임시 테이블 정리 완료: temp_rule_updates, {rule_table}")
+
     elapsed_time = time.time() - start_time
     logger.info("=" * 50)
     logger.info(f"전체 프로세스 완료! 소요 시간: {elapsed_time:.1f}초 ({elapsed_time/60:.1f}분)")

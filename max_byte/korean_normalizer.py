@@ -38,7 +38,7 @@ class KoreanNormalizer:
     - DML → affected rows (int) 반환
     """
 
-    def __init__(self, db, *, chunk_size: int = 50_000, batch_size: int = 500):
+    def __init__(self, db, *, chunk_size: int = 50_000, batch_size: int = 5_000):
         self.db = db
         self.chunk_size = chunk_size
         self.batch_size = batch_size
@@ -119,16 +119,16 @@ class KoreanNormalizer:
             if df.empty:
                 break
 
-            # NFC 정규화 적용
+            # NFC 정규화 적용 (notna 마스크로 사전 필터링)
             df = df.copy()
-            df['_nfc'] = df[column].apply(
-                lambda x: unicodedata.normalize('NFC', x) if pd.notna(x) else x
+            mask = df[column].notna()
+            df['_nfc'] = df[column]
+            df.loc[mask, '_nfc'] = df.loc[mask, column].apply(
+                unicodedata.normalize, args=('NFC',)
             )
 
-            # 배치 CASE WHEN UPDATE
-            for batch_start in range(0, len(df), self.batch_size):
-                batch = df.iloc[batch_start:batch_start + self.batch_size]
-                self._batch_update(table, column, pk, batch)
+            # 단일 연결 + 단일 UPDATE JOIN으로 벌크 반영
+            self._bulk_update(table, column, pk, df)
 
             nfd_fixed += len(df)
             processed += len(df)
@@ -139,17 +139,20 @@ class KoreanNormalizer:
         print(f"   ✅ NFD 정규화: {nfd_fixed:,}건")
         return nfd_fixed
 
-    def _batch_update(self, table: str, column: str, pk: str, batch_df) -> None:
-        """InnoDB 임시테이블 + UPDATE JOIN으로 배치 UPDATE.
+    def _bulk_update(self, table: str, column: str, pk: str, df) -> None:
+        """InnoDB 임시테이블 + 단일 UPDATE JOIN으로 벌크 UPDATE.
 
-        pymysql executemany는 UPDATE에 대해 multi-row rewrite를 지원하지 않아
-        여전히 행당 개별 실행됨. 임시테이블에 INSERT (multi-row) 후
-        UPDATE JOIN 1회로 처리하여 DB 왕복 최소화.
+        단일 연결에서 CREATE → bulk INSERT → UPDATE JOIN → COMMIT 1회.
+        iterrows() 대신 벡터화 추출로 파라미터 생성.
         """
-        params = [
-            (str(row[pk]), row["_nfc"])
-            for _, row in batch_df.iterrows()
-        ]
+        if df.empty:
+            return
+
+        # 벡터화 파라미터 추출 (iterrows 대비 10~100x 빠름)
+        params = list(zip(
+            df[pk].astype(str).values,
+            df['_nfc'].values,
+        ))
 
         raw_conn = self.db._engine.raw_connection()
         try:
@@ -164,13 +167,14 @@ class KoreanNormalizer:
             )
             cursor.execute("TRUNCATE TABLE `_tmp_nfc`")
 
-            # multi-row INSERT (pymysql이 자동으로 multi-row rewrite)
-            cursor.executemany(
-                "INSERT INTO `_tmp_nfc` (`pk_val`, `val`) VALUES (%s, %s)",
-                params,
-            )
+            # batch_size 단위 INSERT (같은 연결 내, pymysql multi-row rewrite)
+            for i in range(0, len(params), self.batch_size):
+                cursor.executemany(
+                    "INSERT INTO `_tmp_nfc` (`pk_val`, `val`) VALUES (%s, %s)",
+                    params[i:i + self.batch_size],
+                )
 
-            # UPDATE JOIN — 1회 DB 왕복으로 전체 배치 반영
+            # UPDATE JOIN 1회로 전체 반영
             cursor.execute(
                 f"UPDATE {table} t "
                 f"INNER JOIN `_tmp_nfc` s ON t.`{pk}` = s.`pk_val` "
