@@ -304,7 +304,7 @@ def _stream_export(db: NcpDB, query: str, dat_path: str, base_path: str,
     part_idx = 1
     part_size = 0
 
-    with db._engine.connect() as conn:
+    with db.engine.connect() as conn:
         chunks = pd.read_sql(sa_text(query), conn, chunksize=chunk_size)
 
         with open(dat_path, 'w', encoding='utf-8-sig') as dat_f:

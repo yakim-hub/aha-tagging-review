@@ -26,11 +26,14 @@
         pp.step_data_clean(table)
 """
 
+import logging
 import time
 
 from .byte_validator import ByteValidator
 from .korean_normalizer import KoreanNormalizer
 from .data_cleaner import DataCleaner
+
+logger = logging.getLogger(__name__)
 
 
 class Postprocessor:
@@ -83,36 +86,36 @@ class Postprocessor:
         Returns:
             각 단계별 결과를 담은 dict
         """
-        print(f"\n{'#'*70}")
-        print(f"# 후처리 파이프라인 시작: {table}")
-        print(f"{'#'*70}")
+        logger.info("#" * 70)
+        logger.info(f"# 후처리 파이프라인 시작: {table}")
+        logger.info("#" * 70)
 
         start = time.time()
         results = {}
 
         # Step 2.0: 폐업 가맹점 NULL 처리
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
+        logger.info("─" * 70)
         results['closed_nullified'] = self.cleaner.nullify_closed(table)
 
         # Step 2.1: 바이트 검증 & 절삭
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.1: 바이트 검증 & 절삭")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.1: 바이트 검증 & 절삭")
+        logger.info("─" * 70)
         self.byte_validator.validate_and_fix(table, byte_columns, byte_limits, comma_cols, pk=pk)
         results['byte_validation'] = 'done'
 
         # Step 2.2: 한글 정규화
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.2: 한글 NFD→NFC 정규화")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.2: 한글 NFD→NFC 정규화")
+        logger.info("─" * 70)
         results['normalization'] = self.normalizer.normalize(table, normalize_col, pk)
 
         # Step 2.3: 데이터 품질 정제
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.3: 데이터 품질 정제")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.3: 데이터 품질 정제")
+        logger.info("─" * 70)
         clean_result = self.cleaner.clean_all(table, menu_col, name_col, addr_col)
         results['cleaning'] = {
             'total': clean_result.total,
@@ -122,9 +125,9 @@ class Postprocessor:
 
         elapsed = time.time() - start
 
-        print(f"\n{'#'*70}")
-        print(f"# 후처리 완료 | 총 {elapsed:.2f}s")
-        print(f"{'#'*70}")
+        logger.info("#" * 70)
+        logger.info(f"# 후처리 완료 | 총 {elapsed:.2f}s")
+        logger.info("#" * 70)
 
         return results
 
@@ -158,23 +161,23 @@ class Postprocessor:
         Returns:
             각 단계별 결과를 담은 dict
         """
-        print(f"\n{'#'*70}")
-        print(f"# 평가정보 후처리 파이프라인 시작: {table}")
-        print(f"{'#'*70}")
+        logger.info("#" * 70)
+        logger.info(f"# 평가정보 후처리 파이프라인 시작: {table}")
+        logger.info("#" * 70)
 
         start = time.time()
         results = {}
 
         # Step 2.0: 폐업 가맹점 NULL 처리
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.0: 폐업 가맹점 상세정보 NULL 처리")
+        logger.info("─" * 70)
         results['closed_nullified'] = self.cleaner.nullify_closed(table)
 
         # Step 2.1: 바이트 검증 & 절삭 (|::| 구분자 기준)
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.1: 바이트 검증 & 절삭 ({review_col})")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info(f"📌 Step 2.1: 바이트 검증 & 절삭 ({review_col})")
+        logger.info("─" * 70)
 
         over_count = self.byte_validator.check_single_column(table, review_col, byte_limit)
         if over_count > 0:
@@ -184,24 +187,24 @@ class Postprocessor:
         results['byte_validation'] = 'done'
 
         # Step 2.2: 한글 정규화
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.2: 한글 NFD→NFC 정규화 ({review_col})")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info(f"📌 Step 2.2: 한글 NFD→NFC 정규화 ({review_col})")
+        logger.info("─" * 70)
         results['normalization'] = self.normalizer.normalize(
             table, review_col, pk, null_jamo=False
         )
 
         # Step 2.3: 데이터 품질 정제 (줄바꿈/빈문자열/TRIM)
-        print(f"\n{'─'*70}")
-        print(f"📌 Step 2.3: 데이터 품질 정제")
-        print(f"{'─'*70}")
+        logger.info("─" * 70)
+        logger.info("📌 Step 2.3: 데이터 품질 정제")
+        logger.info("─" * 70)
         results['cleaning'] = self._clean_review(table, review_col)
 
         elapsed = time.time() - start
 
-        print(f"\n{'#'*70}")
-        print(f"# 평가정보 후처리 완료 | 총 {elapsed:.2f}s")
-        print(f"{'#'*70}")
+        logger.info("#" * 70)
+        logger.info(f"# 평가정보 후처리 완료 | 총 {elapsed:.2f}s")
+        logger.info("#" * 70)
 
         return results
 

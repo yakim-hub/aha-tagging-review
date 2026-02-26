@@ -25,7 +25,6 @@ import os
 import sys
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -33,6 +32,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from db_utils import NcpDB
+from helpers import run_parallel
 
 logging.basicConfig(
     level=logging.INFO,
@@ -314,7 +314,7 @@ def _load_common_with_own_db(period_dir: Path, cfg: dict,
         db.update(_common_ddl(baseymd, columns))
         db.update(f"TRUNCATE TABLE {tbl}")
         return load_data_type(
-            db._engine, period_dir, cfg["common_pattern"],
+            db.engine, period_dir, cfg["common_pattern"],
             tbl, columns, len(columns),
             "부가정보", chunk_size, batch_size,
         )
@@ -331,7 +331,7 @@ def _load_review_with_own_db(period_dir: Path, cfg: dict,
         db.update(_review_ddl(baseymd, columns))
         db.update(f"TRUNCATE TABLE {tbl}")
         return load_data_type(
-            db._engine, period_dir, cfg["review_pattern"],
+            db.engine, period_dir, cfg["review_pattern"],
             tbl, columns, len(columns),
             "평가정보", chunk_size, batch_size,
         )
@@ -366,29 +366,17 @@ def load_period(period_name: str, history_dir: Path,
                         f"{DEST_DB}.{review_table_name(baseymd)}")
         return {"common": 0, "review": 0}
 
-    results = {}
-    futures = {}
+    tasks = {}
+    if load_common:
+        tasks["common"] = (_load_common_with_own_db, (period_dir, cfg, chunk_size, batch_size))
+    if load_review:
+        tasks["review"] = (_load_review_with_own_db, (period_dir, cfg, chunk_size, batch_size))
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        if load_common:
-            futures[ex.submit(
-                _load_common_with_own_db,
-                period_dir, cfg, chunk_size, batch_size,
-            )] = "common"
-        if load_review:
-            futures[ex.submit(
-                _load_review_with_own_db,
-                period_dir, cfg, chunk_size, batch_size,
-            )] = "review"
+    def _on_done(label, rows):
+        data_label = "부가정보" if label == "common" else "평가정보"
+        logger.info(f"  {data_label} 적재 완료: {rows:,}행")
 
-        for f in as_completed(futures):
-            label = futures[f]
-            rows = f.result()
-            results[label] = rows
-            data_label = "부가정보" if label == "common" else "평가정보"
-            logger.info(f"  {data_label} 적재 완료: {rows:,}행")
-
-    return results
+    return run_parallel(tasks, on_complete=_on_done)
 
 
 # ============================================================
@@ -410,45 +398,28 @@ def load_from_dat_files(baseymd: str, output_dir: str,
         load_review: 평가정보 적재 여부
     """
     out = Path(output_dir)
-    results = {}
-    futures = {}
 
     common_dat = out / f"DAA_M_TMDAAUH02_WASB_001_{baseymd}.dat"
     review_dat = out / f"DAA_M_TMDAAUH01_WASB_001_{baseymd}.dat"
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        if load_common and common_dat.exists():
-            cfg = {
-                "baseymd": baseymd,
-                "common_pattern": common_dat.name,
-            }
-            futures[ex.submit(
-                _load_common_with_own_db,
-                out, cfg, chunk_size, batch_size,
-            )] = "common"
-        elif load_common:
-            logger.warning(f"부가정보 dat 파일 없음: {common_dat}")
+    tasks = {}
+    if load_common and common_dat.exists():
+        cfg = {"baseymd": baseymd, "common_pattern": common_dat.name}
+        tasks["common"] = (_load_common_with_own_db, (out, cfg, chunk_size, batch_size))
+    elif load_common:
+        logger.warning(f"부가정보 dat 파일 없음: {common_dat}")
 
-        if load_review and review_dat.exists():
-            cfg = {
-                "baseymd": baseymd,
-                "review_pattern": review_dat.name,
-            }
-            futures[ex.submit(
-                _load_review_with_own_db,
-                out, cfg, chunk_size, batch_size,
-            )] = "review"
-        elif load_review:
-            logger.warning(f"평가정보 dat 파일 없음: {review_dat}")
+    if load_review and review_dat.exists():
+        cfg = {"baseymd": baseymd, "review_pattern": review_dat.name}
+        tasks["review"] = (_load_review_with_own_db, (out, cfg, chunk_size, batch_size))
+    elif load_review:
+        logger.warning(f"평가정보 dat 파일 없음: {review_dat}")
 
-        for f in as_completed(futures):
-            label = futures[f]
-            rows = f.result()
-            results[label] = rows
-            data_label = "부가정보" if label == "common" else "평가정보"
-            logger.info(f"  {data_label} 이력 적재 완료: {rows:,}행")
+    def _on_done(label, rows):
+        data_label = "부가정보" if label == "common" else "평가정보"
+        logger.info(f"  {data_label} 이력 적재 완료: {rows:,}행")
 
-    return results
+    return run_parallel(tasks, on_complete=_on_done)
 
 
 # ============================================================

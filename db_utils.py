@@ -63,6 +63,13 @@ class NcpDB:
             self._engine = None
         return False
 
+    @property
+    def engine(self):
+        """SQLAlchemy Engine 접근. with 문 밖에서 호출 시 RuntimeError."""
+        if self._engine is None:
+            raise RuntimeError("NcpDB가 초기화되지 않았습니다. with 문 내에서 사용하세요.")
+        return self._engine
+
     def execute(self, query: str):
         """
         SQL 실행. SELECT → DataFrame, DML → affected rows (int).

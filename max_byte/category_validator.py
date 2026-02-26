@@ -27,11 +27,14 @@
     result = validator.validate_and_fix("merchant_store.kb_왓섭_공통정보_2월전달용")
 """
 
+import logging
 import time
 from pathlib import Path
 
 import pandas as pd
 from sqlalchemy import text
+
+logger = logging.getLogger(__name__)
 
 
 # CSV → DB 컬럼 매핑
@@ -56,23 +59,23 @@ class CategoryValidator:
         """CSV 마스터를 로드하여 코드 기준 dict-like 구조로 준비."""
         df = pd.read_csv(csv_path, dtype=str)
         df = df.fillna("")
-        print(f"   카테고리 마스터 로드: {len(df):,}건 "
-              f"(Y={len(df[df['사용여부'] == 'Y']):,} / N={len(df[df['사용여부'] == 'N']):,})")
+        logger.info(f"   카테고리 마스터 로드: {len(df):,}건 "
+                    f"(Y={len(df[df['사용여부'] == 'Y']):,} / N={len(df[df['사용여부'] == 'N']):,})")
         return df.set_index("왓섭_카테고리코드")
 
     def _load_migration(self, csv_path: str) -> dict:
         """이전 매핑 CSV를 로드하여 {구_코드: 신_코드} dict 반환."""
         path = Path(csv_path)
         if not path.exists():
-            print(f"   ⚠️ 이전 매핑 CSV 없음: {csv_path}")
+            logger.warning(f"   이전 매핑 CSV 없음: {csv_path}")
             return {}
         df = pd.read_csv(path, dtype=str)
         df = df.dropna(subset=["매핑전_카테고리코드", "매핑후_카테고리코드"])
         if df.empty:
-            print(f"   이전 매핑 CSV 로드: 0건 (빈 파일)")
+            logger.info(f"   이전 매핑 CSV 로드: 0건 (빈 파일)")
             return {}
         migration = dict(zip(df["매핑전_카테고리코드"], df["매핑후_카테고리코드"]))
-        print(f"   이전 매핑 CSV 로드: {len(migration):,}건")
+        logger.info(f"   이전 매핑 CSV 로드: {len(migration):,}건")
         return migration
 
     # ------------------------------------------------------------------
@@ -88,10 +91,10 @@ class CategoryValidator:
                 "mismatched_df": DataFrame, "db_categories": DataFrame,
             }
         """
-        print(f"\n{'='*65}")
-        print(f"🔍 카테고리코드 검증 시작")
-        print(f"   테이블: {table}")
-        print(f"{'='*65}")
+        logger.info("=" * 65)
+        logger.info("카테고리코드 검증 시작")
+        logger.info(f"   테이블: {table}")
+        logger.info("=" * 65)
 
         start = time.time()
 
@@ -99,7 +102,7 @@ class CategoryValidator:
         db_categories = self._load_db_categories(table)
 
         if db_categories.empty:
-            print("   ⚠️ 카테고리코드가 있는 행이 없습니다.")
+            logger.warning("   카테고리코드가 있는 행이 없습니다.")
             return {"unregistered": 0, "deprecated": 0, "mismatched": 0}
 
         # 검증 실행
@@ -110,13 +113,13 @@ class CategoryValidator:
         elapsed = time.time() - start
 
         # 결과 요약
-        print(f"\n{'─'*65}")
-        print(f"📊 검증 결과 요약")
-        print(f"   미등록 코드: {len(unregistered):,}건")
-        print(f"   폐지 코드 (사용여부=N): {len(deprecated):,}건")
-        print(f"   카테고리명 불일치: {len(mismatched):,}건")
-        print(f"   소요: {elapsed:.2f}s")
-        print(f"{'='*65}")
+        logger.info("─" * 65)
+        logger.info("검증 결과 요약")
+        logger.info(f"   미등록 코드: {len(unregistered):,}건")
+        logger.info(f"   폐지 코드 (사용여부=N): {len(deprecated):,}건")
+        logger.info(f"   카테고리명 불일치: {len(mismatched):,}건")
+        logger.info(f"   소요: {elapsed:.2f}s")
+        logger.info("=" * 65)
 
         return {
             "unregistered": len(unregistered),
@@ -147,12 +150,12 @@ class CategoryValidator:
         # 검증 결과가 비어있으면 수정할 것 없음
         total_issues = result.get("unregistered", 0) + result.get("deprecated", 0) + result.get("mismatched", 0)
         if total_issues == 0:
-            print("\n✅ 수정할 항목 없음")
+            logger.info("수정할 항목 없음")
             return result
 
-        print(f"\n{'='*65}")
-        print(f"🔧 자동 수정 시작")
-        print(f"{'='*65}")
+        logger.info("=" * 65)
+        logger.info("자동 수정 시작")
+        logger.info("=" * 65)
 
         fix_start = time.time()
         fixed_records = []     # 수정 완료 기록
@@ -184,15 +187,15 @@ class CategoryValidator:
         )
 
         # 수정 결과 요약
-        print(f"\n{'─'*65}")
-        print(f"📊 수정 결과 요약")
-        print(f"   카테고리명 불일치 수정: {fixed_mismatched:,}개 코드")
-        print(f"   폐지/미등록 코드 수정: {fixed_invalid:,}개 코드")
-        print(f"   미해결 (이전 매핑 필요): {len(unresolved_records):,}개 코드")
+        logger.info("─" * 65)
+        logger.info("수정 결과 요약")
+        logger.info(f"   카테고리명 불일치 수정: {fixed_mismatched:,}개 코드")
+        logger.info(f"   폐지/미등록 코드 수정: {fixed_invalid:,}개 코드")
+        logger.info(f"   미해결 (이전 매핑 필요): {len(unresolved_records):,}개 코드")
         if report_path:
-            print(f"   📄 리포트: {report_path}")
-        print(f"   소요: {fix_elapsed:.2f}s")
-        print(f"{'='*65}")
+            logger.info(f"   리포트: {report_path}")
+        logger.info(f"   소요: {fix_elapsed:.2f}s")
+        logger.info("=" * 65)
 
         return {
             "unregistered": result["unregistered"],
@@ -212,13 +215,13 @@ class CategoryValidator:
         Returns:
             (fixed_count, fixed_records_list)
         """
-        print("\n[수정 1] 카테고리명 불일치 수정...")
+        logger.info("[수정 1] 카테고리명 불일치 수정...")
 
         codes = mismatched_df["왓섭_카테고리코드"].unique()
         fixed_count = 0
         fixed_records = []
 
-        with self.db._engine.begin() as conn:
+        with self.db.engine.begin() as conn:
             for code in codes:
                 if code not in self.master.index:
                     continue
@@ -257,9 +260,9 @@ class CategoryValidator:
                         "변경내용": changes,
                         "영향행수": affected,
                     })
-                    print(f"   ✅ {code}: {affected:,}행 수정 ({changes})")
+                    logger.info(f"   {code}: {affected:,}행 수정 ({changes})")
 
-        print(f"   카테고리명 불일치 수정 완료: {fixed_count}개 코드")
+        logger.info(f"   카테고리명 불일치 수정 완료: {fixed_count}개 코드")
         return fixed_count, fixed_records
 
     # ------------------------------------------------------------------
@@ -273,7 +276,7 @@ class CategoryValidator:
         Returns:
             (fixed_count, fixed_records_list, unresolved_records_list)
         """
-        print("\n[수정 2] 폐지/미등록 코드 수정...")
+        logger.info("[수정 2] 폐지/미등록 코드 수정...")
 
         # 폐지 + 미등록 코드 합치기
         invalid_codes = set()
@@ -290,14 +293,14 @@ class CategoryValidator:
                 code_type[code] = "미등록"
 
         if not invalid_codes:
-            print("   수정 대상 없음")
+            logger.info("   수정 대상 없음")
             return 0, [], []
 
         fixed_count = 0
         fixed_records = []
         unresolved_records = []
 
-        with self.db._engine.begin() as conn:
+        with self.db.engine.begin() as conn:
             for code in sorted(invalid_codes):
                 typ = code_type[code]
 
@@ -314,7 +317,7 @@ class CategoryValidator:
                         "사유": f"이전 매핑 CSV에 없음 (category_migration.csv에 매핑전/매핑후 추가 필요)",
                         "영향행수": int(cnt),
                     })
-                    print(f"   ⚠️ {code} ({typ}): 이전 매핑 없음 → 미해결")
+                    logger.warning(f"   {code} ({typ}): 이전 매핑 없음 → 미해결")
                     continue
 
                 # 신규 코드가 마스터에 유효한지 검증
@@ -325,7 +328,7 @@ class CategoryValidator:
                         "사유": f"신규코드 {new_code}가 마스터에 없음",
                         "영향행수": 0,
                     })
-                    print(f"   ⚠️ {code} ({typ}): 신규코드 {new_code}가 마스터에 미등록")
+                    logger.warning(f"   {code} ({typ}): 신규코드 {new_code}가 마스터에 미등록")
                     continue
 
                 new_master = self.master.loc[new_code]
@@ -336,7 +339,7 @@ class CategoryValidator:
                         "사유": f"신규코드 {new_code}도 사용여부=N (폐지)",
                         "영향행수": 0,
                     })
-                    print(f"   ⚠️ {code} ({typ}): 신규코드 {new_code}도 폐지됨")
+                    logger.warning(f"   {code} ({typ}): 신규코드 {new_code}도 폐지됨")
                     continue
 
                 # UPDATE 실행: 코드 + 5단계 카테고리명
@@ -361,9 +364,9 @@ class CategoryValidator:
                         "변경내용": f"코드+카테고리명 이전 ({typ}→유효)",
                         "영향행수": affected,
                     })
-                    print(f"   ✅ {code} → {new_code} ({typ}): {affected:,}행 수정")
+                    logger.info(f"   {code} → {new_code} ({typ}): {affected:,}행 수정")
 
-        print(f"   폐지/미등록 수정 완료: {fixed_count}개 코드, 미해결: {len(unresolved_records)}개")
+        logger.info(f"   폐지/미등록 수정 완료: {fixed_count}개 코드, 미해결: {len(unresolved_records)}개")
         return fixed_count, fixed_records, unresolved_records
 
     # ------------------------------------------------------------------
@@ -390,38 +393,38 @@ class CategoryValidator:
         """
         df = self.db.execute(query)
         total = df['건수'].sum()
-        print(f"   DB 카테고리 조합: {len(df):,}건 (총 {total:,}행)")
+        logger.info(f"   DB 카테고리 조합: {len(df):,}건 (총 {total:,}행)")
         return df
 
     def _check_unregistered(self, db_df: pd.DataFrame) -> pd.DataFrame:
         """DB에는 있지만 CSV 마스터에 없는 코드."""
-        print("\n[검증 1] 미등록 코드 확인...")
+        logger.info("[검증 1] 미등록 코드 확인...")
 
         db_codes = set(db_df["왓섭_카테고리코드"].unique())
         master_codes = set(self.master.index)
         unregistered_codes = db_codes - master_codes
 
         if not unregistered_codes:
-            print("   ✅ 미등록 코드 없음")
+            logger.info("   미등록 코드 없음")
             return pd.DataFrame()
 
         result = db_df[db_df["왓섭_카테고리코드"].isin(unregistered_codes)].copy()
         result = result.sort_values("건수", ascending=False)
         total_rows = result["건수"].sum()
 
-        print(f"   ⚠️ 미등록 코드: {len(unregistered_codes)}개 ({total_rows:,}행 영향)")
+        logger.warning(f"   미등록 코드: {len(unregistered_codes)}개 ({total_rows:,}행 영향)")
         for _, row in result.head(10).iterrows():
-            print(f"      {row['왓섭_카테고리코드']} | "
-                  f"{row['왓섭_대분류_카테고리명']}>{row['왓섭_중분류_카테고리명']} | "
-                  f"{row['건수']:,}건")
+            logger.info(f"      {row['왓섭_카테고리코드']} | "
+                        f"{row['왓섭_대분류_카테고리명']}>{row['왓섭_중분류_카테고리명']} | "
+                        f"{row['건수']:,}건")
         if len(result) > 10:
-            print(f"      ... 외 {len(result) - 10}건")
+            logger.info(f"      ... 외 {len(result) - 10}건")
 
         return result
 
     def _check_deprecated(self, db_df: pd.DataFrame) -> pd.DataFrame:
         """DB에 있는 코드 중 CSV에서 사용여부=N인 것."""
-        print("\n[검증 2] 폐지 코드 확인 (사용여부=N)...")
+        logger.info("[검증 2] 폐지 코드 확인 (사용여부=N)...")
 
         deprecated_codes = set(
             self.master[self.master["사용여부"] == "N"].index
@@ -430,7 +433,7 @@ class CategoryValidator:
         found = db_codes & deprecated_codes
 
         if not found:
-            print("   ✅ 폐지 코드 없음")
+            logger.info("   폐지 코드 없음")
             return pd.DataFrame()
 
         result = db_df[db_df["왓섭_카테고리코드"].isin(found)].copy()
@@ -442,21 +445,21 @@ class CategoryValidator:
             lambda c: self.master.loc[c, "변경사유"] if c in self.master.index else ""
         )
 
-        print(f"   ⚠️ 폐지 코드: {len(found)}개 ({total_rows:,}행 영향)")
+        logger.warning(f"   폐지 코드: {len(found)}개 ({total_rows:,}행 영향)")
         for _, row in result.head(10).iterrows():
             reason = row.get("변경사유", "")
             reason_str = f" ({reason})" if reason else ""
-            print(f"      {row['왓섭_카테고리코드']} | "
-                  f"{row['왓섭_대분류_카테고리명']}>{row['왓섭_중분류_카테고리명']} | "
-                  f"{row['건수']:,}건{reason_str}")
+            logger.info(f"      {row['왓섭_카테고리코드']} | "
+                        f"{row['왓섭_대분류_카테고리명']}>{row['왓섭_중분류_카테고리명']} | "
+                        f"{row['건수']:,}건{reason_str}")
         if len(result) > 10:
-            print(f"      ... 외 {len(result) - 10}건")
+            logger.info(f"      ... 외 {len(result) - 10}건")
 
         return result
 
     def _check_mismatched(self, db_df: pd.DataFrame) -> pd.DataFrame:
         """코드는 매칭되지만 카테고리명이 다른 건."""
-        print("\n[검증 3] 카테고리명 불일치 확인...")
+        logger.info("[검증 3] 카테고리명 불일치 확인...")
 
         results = []
 
@@ -494,7 +497,7 @@ class CategoryValidator:
                     })
 
         if not results:
-            print("   ✅ 카테고리명 불일치 없음")
+            logger.info("   카테고리명 불일치 없음")
             return pd.DataFrame()
 
         result_df = pd.DataFrame(results)
@@ -506,14 +509,14 @@ class CategoryValidator:
             db_df["왓섭_카테고리코드"].isin(result_df["왓섭_카테고리코드"])
         ]["건수"].sum()
 
-        print(f"   ⚠️ 카테고리명 불일치: {len(result_df)}건 "
-              f"({unique_codes}개 코드, {total_rows:,}행 영향)")
+        logger.warning(f"   카테고리명 불일치: {len(result_df)}건 "
+                       f"({unique_codes}개 코드, {total_rows:,}행 영향)")
         for _, row in result_df.head(10).iterrows():
-            print(f"      {row['왓섭_카테고리코드']} | {row['단계']} | "
-                  f"DB: '{row['DB값']}' → 마스터: '{row['마스터값']}' | "
-                  f"{row['건수']:,}건")
+            logger.info(f"      {row['왓섭_카테고리코드']} | {row['단계']} | "
+                        f"DB: '{row['DB값']}' → 마스터: '{row['마스터값']}' | "
+                        f"{row['건수']:,}건")
         if len(result_df) > 10:
-            print(f"      ... 외 {len(result_df) - 10}건")
+            logger.info(f"      ... 외 {len(result_df) - 10}건")
 
         return result_df
 

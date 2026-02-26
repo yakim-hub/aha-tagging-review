@@ -19,8 +19,13 @@ DB 연결 객체(execute 메서드)만 있으면 어디서든 사용 가능.
     cleaner.nullify_junk_values(table, column="col1")
 """
 
+import logging
 import time
 from dataclasses import dataclass, field
+
+from helpers import parse_table_ref
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -87,23 +92,22 @@ class DataCleaner:
         Returns:
             NULL 처리된 행 수
         """
-        print("\n[폐업 NULL 처리] 폐업여부=1 상세정보 NULL 처리...")
+        logger.info("[폐업 NULL 처리] 폐업여부=1 상세정보 NULL 처리...")
 
         # 폐업 건수 확인
         cnt_df = self.db.execute(
             f"SELECT COUNT(*) AS cnt FROM {table} WHERE `폐업여부` = '1'"
         )
         closed_count = int(cnt_df['cnt'].iloc[0])
-        print(f"   폐업여부=1: {closed_count:,}건")
+        logger.info(f"   폐업여부=1: {closed_count:,}건")
 
         if closed_count == 0:
-            print("   ✅ 폐업 가맹점 없음")
+            logger.info("   ✅ 폐업 가맹점 없음")
             return 0
 
         # 테이블의 전체 컬럼 조회
-        schema_table = table.split('.')
-        if len(schema_table) == 2:
-            schema, tbl = schema_table
+        schema, tbl = parse_table_ref(table)
+        if schema:
             col_query = (
                 f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
                 f"WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{tbl}' "
@@ -112,7 +116,7 @@ class DataCleaner:
         else:
             col_query = (
                 f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
-                f"WHERE TABLE_NAME = '{table}' "
+                f"WHERE TABLE_NAME = '{tbl}' "
                 f"ORDER BY ORDINAL_POSITION"
             )
         col_df = self.db.execute(col_query)
@@ -122,7 +126,7 @@ class DataCleaner:
         null_columns = [c for c in all_columns if c not in self.KEEP_ON_CLOSED]
 
         if not null_columns:
-            print("   ✅ NULL 처리 대상 컬럼 없음")
+            logger.info("   ✅ NULL 처리 대상 컬럼 없음")
             return 0
 
         # 단일 UPDATE로 처리
@@ -131,8 +135,8 @@ class DataCleaner:
             f"UPDATE {table} SET {set_clauses} WHERE `폐업여부` = '1'"
         )
 
-        print(f"   NULL 처리 컬럼: {len(null_columns)}개")
-        print(f"   ✅ {affected:,}건 처리 완료")
+        logger.info(f"   NULL 처리 컬럼: {len(null_columns)}개")
+        logger.info(f"   ✅ {affected:,}건 처리 완료")
         return affected
 
     # ------------------------------------------------------------------
@@ -165,10 +169,10 @@ class DataCleaner:
         Returns:
             CleanResult 객체
         """
-        print(f"\n{'='*65}")
-        print(f"🧹 데이터 품질 정제 시작")
-        print(f"   테이블: {table}")
-        print(f"{'='*65}")
+        logger.info("=" * 65)
+        logger.info("데이터 품질 정제 시작")
+        logger.info(f"   테이블: {table}")
+        logger.info("=" * 65)
 
         start = time.time()
         result = CleanResult()
@@ -203,7 +207,7 @@ class DataCleaner:
         if total_issues > 0:
             self._combined_update(table, menu_col, name_col, addr_col, counts)
         else:
-            print("\n[Step 1~6] 처리 대상 없음 — UPDATE 스킵")
+            logger.info("[Step 1~6] 처리 대상 없음 — UPDATE 스킵")
 
         elapsed = time.time() - start
         self._print_summary(result, elapsed)
@@ -228,13 +232,12 @@ class DataCleaner:
         Returns:
             {컬럼명: 치환건수} dict
         """
-        print("\n[Step 0-a] 줄바꿈 제거 (\\n, \\r → 공백)...")
+        logger.info("[Step 0-a] 줄바꿈 제거 (\\n, \\r → 공백)...")
 
         if columns is None:
             # VARCHAR, TEXT 등 문자열 컬럼만 자동 감지
-            schema_table = table.split('.')
-            if len(schema_table) == 2:
-                schema, tbl = schema_table
+            schema, tbl = parse_table_ref(table)
+            if schema:
                 col_query = (
                     f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
                     f"WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{tbl}' "
@@ -243,14 +246,14 @@ class DataCleaner:
             else:
                 col_query = (
                     f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
-                    f"WHERE TABLE_NAME = '{table}' "
+                    f"WHERE TABLE_NAME = '{tbl}' "
                     f"AND DATA_TYPE IN ('varchar', 'text', 'longtext', 'mediumtext', 'tinytext', 'char')"
                 )
             col_df = self.db.execute(col_query)
             columns = col_df['COLUMN_NAME'].tolist()
 
         if not columns:
-            print("   ✅ 문자열 컬럼 없음")
+            logger.info("   문자열 컬럼 없음")
             return {}
 
         # 줄바꿈 포함 건수 집계 (단일 쿼리)
@@ -265,7 +268,7 @@ class DataCleaner:
         targets = {col: int(cnt) for col, cnt in count_row.items() if cnt > 0}
 
         if not targets:
-            print(f"   ✅ 줄바꿈 포함 데이터 없음 ({len(columns)}개 컬럼 체크)")
+            logger.info(f"   줄바꿈 포함 데이터 없음 ({len(columns)}개 컬럼 체크)")
             return {}
 
         # 통합 UPDATE (대상 컬럼만)
@@ -286,8 +289,8 @@ class DataCleaner:
 
         total = sum(targets.values())
         for col, cnt in targets.items():
-            print(f"   {col}: {cnt:,}건")
-        print(f"   ✅ 총 {total:,}건 줄바꿈 치환 완료")
+            logger.info(f"   {col}: {cnt:,}건")
+        logger.info(f"   총 {total:,}건 줄바꿈 치환 완료")
 
         return targets
 
@@ -304,7 +307,7 @@ class DataCleaner:
                     f"UPDATE {table} SET `{col}` = NULL WHERE `{col}` = ''"
                 )
             results[col] = int(cnt)
-            print(f"   빈문자열→NULL | {col}: {cnt:,}건")
+            logger.info(f"   빈문자열→NULL | {col}: {cnt:,}건")
 
         return results
 
@@ -323,7 +326,7 @@ class DataCleaner:
                     f"WHERE `{col}` IS NOT NULL AND `{col}` != TRIM(`{col}`)"
                 )
             results[col] = int(cnt)
-            print(f"   TRIM | {col}: {cnt:,}건")
+            logger.info(f"   TRIM | {col}: {cnt:,}건")
 
         return results
 
@@ -393,7 +396,7 @@ class DataCleaner:
             )
         result['numeric'] = int(numeric_cnt)
 
-        print(f"   정크→NULL | {column}: 짧은값 {short_cnt:,} / 특수문자 {special_cnt:,} / 숫자 {numeric_cnt:,}")
+        logger.info(f"   정크→NULL | {column}: 짧은값 {short_cnt:,} / 특수문자 {special_cnt:,} / 숫자 {numeric_cnt:,}")
         return result
 
     # ------------------------------------------------------------------
@@ -409,7 +412,7 @@ class DataCleaner:
         기존 4개 UPDATE (각각 전체 테이블 스캔) → 1개 UPDATE로 합쳐
         테이블 스캔 횟수를 줄임.
         """
-        print("\n[Step 1~6] 통합 UPDATE 실행...")
+        logger.info("[Step 1~6] 통합 UPDATE 실행...")
 
         # menu_col: 빈문자열→NULL, TRIM, 짧은값→NULL, 특수문자→NULL, 숫자→NULL
         # name_col: TRIM, 특수문자→NULL ("-" 예외)
@@ -454,10 +457,10 @@ class DataCleaner:
                    AND `{name_col}` NOT REGEXP '^-+$')
         """)
 
-        print(f"   빈문자열→NULL | {menu_col}: {counts['empty_menu']:,}건 | {addr_col}: {counts['empty_addr']:,}건")
-        print(f"   TRIM | {menu_col}: {counts['trim_menu']:,}건 | {name_col}: {counts['trim_name']:,}건")
-        print(f"   메뉴 정크→NULL | 짧은값: {counts['short_menu']:,} | 특수문자: {counts['special_menu']:,} | 숫자: {counts['numeric_menu']:,}")
-        print(f"   {name_col} 특수문자→NULL: {counts['special_name']:,}건")
+        logger.info(f"   빈문자열→NULL | {menu_col}: {counts['empty_menu']:,}건 | {addr_col}: {counts['empty_addr']:,}건")
+        logger.info(f"   TRIM | {menu_col}: {counts['trim_menu']:,}건 | {name_col}: {counts['trim_name']:,}건")
+        logger.info(f"   메뉴 정크→NULL | 짧은값: {counts['short_menu']:,} | 특수문자: {counts['special_menu']:,} | 숫자: {counts['numeric_menu']:,}")
+        logger.info(f"   {name_col} 특수문자→NULL: {counts['special_name']:,}건")
 
     # ------------------------------------------------------------------
     # 내부: 집계 쿼리
@@ -467,7 +470,7 @@ class DataCleaner:
         self, table: str, menu_col: str, name_col: str, addr_col: str
     ) -> dict:
         """전체 이슈 건수를 단일 쿼리로 집계."""
-        print("\n[Step 0] 이슈 건수 집계...")
+        logger.info("[Step 0] 이슈 건수 집계...")
 
         sql = f"""
             SELECT
@@ -488,7 +491,7 @@ class DataCleaner:
         """
         row = self.db.execute(sql).iloc[0]
         counts = {k: int(v) for k, v in row.items()}
-        print(f"   ✅ 집계 완료")
+        logger.info("   ✅ 집계 완료")
         return counts
 
     # ------------------------------------------------------------------
@@ -499,7 +502,7 @@ class DataCleaner:
         self, table: str, menu_col: str, addr_col: str, counts: dict
     ) -> dict:
         """빈문자열 → NULL (Multi-column UPDATE)."""
-        print("\n[Step 1] 빈문자열 → NULL...")
+        logger.info("[Step 1] 빈문자열 → NULL...")
         empty_menu = counts['empty_menu']
         empty_addr = counts['empty_addr']
 
@@ -511,14 +514,14 @@ class DataCleaner:
                 WHERE `{menu_col}` = '' OR `{addr_col}` = ''
             """)
 
-        print(f"   {menu_col}: {empty_menu:,}건 | {addr_col}: {empty_addr:,}건")
+        logger.info(f"   {menu_col}: {empty_menu:,}건 | {addr_col}: {empty_addr:,}건")
         return {menu_col: empty_menu, addr_col: empty_addr}
 
     def _trim(
         self, table: str, menu_col: str, name_col: str, counts: dict
     ) -> dict:
         """앞뒤 공백 제거 (Multi-column UPDATE)."""
-        print("\n[Step 2] 공백 제거 (TRIM)...")
+        logger.info("[Step 2] 공백 제거 (TRIM)...")
         trim_menu = counts['trim_menu']
         trim_name = counts['trim_name']
 
@@ -531,14 +534,14 @@ class DataCleaner:
                    OR (`{name_col}` IS NOT NULL AND `{name_col}` != TRIM(`{name_col}`))
             """)
 
-        print(f"   {menu_col}: {trim_menu:,}건 | {name_col}: {trim_name:,}건")
+        logger.info(f"   {menu_col}: {trim_menu:,}건 | {name_col}: {trim_name:,}건")
         return {menu_col: trim_menu, name_col: trim_name}
 
     def _nullify_menu_junk(
         self, table: str, menu_col: str, counts: dict
     ) -> dict:
         """메뉴명 정크값 통합 NULL 처리 (짧은값 + 특수문자 + 숫자)."""
-        print("\n[Step 3-5] 메뉴명 정크값 → NULL...")
+        logger.info("[Step 3-5] 메뉴명 정크값 → NULL...")
         short = counts['short_menu']
         special = counts['special_menu']
         numeric = counts['numeric_menu']
@@ -555,14 +558,14 @@ class DataCleaner:
                   )
             """)
 
-        print(f"   짧은값: {short:,} | 특수문자: {special:,} | 숫자: {numeric:,}")
+        logger.info(f"   짧은값: {short:,} | 특수문자: {special:,} | 숫자: {numeric:,}")
         return {'short': short, 'special': special, 'numeric': numeric}
 
     def _nullify_name_special(
         self, table: str, name_col: str, counts: dict
     ) -> int:
         """가맹점명 특수문자만 → NULL ("-" 예외)."""
-        print(f"\n[Step 6] {name_col} 특수문자만 → NULL ('-' 예외)...")
+        logger.info(f"[Step 6] {name_col} 특수문자만 → NULL ('-' 예외)...")
         cnt = counts['special_name']
 
         if cnt > 0:
@@ -574,7 +577,7 @@ class DataCleaner:
                   AND `{name_col}` NOT REGEXP '^-+$'
             """)
 
-        print(f"   {name_col}: {cnt:,}건")
+        logger.info(f"   {name_col}: {cnt:,}건")
         return cnt
 
     # ------------------------------------------------------------------
@@ -584,15 +587,15 @@ class DataCleaner:
     @staticmethod
     def _print_summary(result: CleanResult, elapsed: float) -> None:
         """정제 결과 요약 출력."""
-        print(f"\n{'='*65}")
-        print(f"📊 품질 정제 결과")
-        print(f"{'='*65}")
-        print(f"   줄바꿈 치환: {sum(result.newline_replaced.values()):,}건")
-        print(f"   빈문자열 NULL: {sum(result.empty_to_null.values()):,}건")
-        print(f"   공백 제거: {sum(result.trimmed.values()):,}건")
-        print(f"   짧은값 NULL: {result.short_nulled:,}건")
-        print(f"   특수문자 NULL: {sum(result.special_char_nulled.values()):,}건")
-        print(f"   숫자 NULL: {result.numeric_nulled:,}건")
-        print(f"   ─────────────────────────────")
-        print(f"   총 처리: {result.total:,}건 | {elapsed:.2f}s")
-        print(f"{'='*65}")
+        logger.info("=" * 65)
+        logger.info("📊 품질 정제 결과")
+        logger.info("=" * 65)
+        logger.info(f"   줄바꿈 치환: {sum(result.newline_replaced.values()):,}건")
+        logger.info(f"   빈문자열 NULL: {sum(result.empty_to_null.values()):,}건")
+        logger.info(f"   공백 제거: {sum(result.trimmed.values()):,}건")
+        logger.info(f"   짧은값 NULL: {result.short_nulled:,}건")
+        logger.info(f"   특수문자 NULL: {sum(result.special_char_nulled.values()):,}건")
+        logger.info(f"   숫자 NULL: {result.numeric_nulled:,}건")
+        logger.info("   ─────────────────────────────")
+        logger.info(f"   총 처리: {result.total:,}건 | {elapsed:.2f}s")
+        logger.info("=" * 65)

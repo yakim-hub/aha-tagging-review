@@ -11,11 +11,14 @@ DB 연결 객체(execute 메서드)만 있으면 어디서든 사용 가능.
     normalizer.normalize(table, column="왓섭_대표메뉴명", pk="가맹점번호")
 """
 
+import logging
 import time
 import unicodedata
 
 import pandas as pd
 from sqlalchemy import text
+
+logger = logging.getLogger(__name__)
 
 
 # U+1100-U+11FF: 한글 자모 분해 영역 (NFD 흔적)
@@ -63,10 +66,10 @@ class KoreanNormalizer:
         Returns:
             {"nfd_fixed": int, "jamo_nulled": int}
         """
-        print(f"\n{'='*65}")
-        print(f"🔤 한글 정규화 시작")
-        print(f"   테이블: {table} | 컬럼: {column}")
-        print(f"{'='*65}")
+        logger.info("=" * 65)
+        logger.info(f"🔤 한글 정규화 시작")
+        logger.info(f"   테이블: {table} | 컬럼: {column}")
+        logger.info("=" * 65)
 
         start = time.time()
 
@@ -75,15 +78,15 @@ class KoreanNormalizer:
         if null_jamo:
             jamo_count = self._null_standalone_jamo(table, column)
         else:
-            print("\n[Step 2] 독립 자모 NULL — 스킵 (null_jamo=False)")
+            logger.info("[Step 2] 독립 자모 NULL — 스킵 (null_jamo=False)")
 
         elapsed = time.time() - start
         total = nfd_count + jamo_count
 
-        print(f"\n📊 결과: NFD 정규화 {nfd_count:,}건 | 독립자모 NULL {jamo_count:,}건 | {elapsed:.2f}s")
+        logger.info(f"📊 결과: NFD 정규화 {nfd_count:,}건 | 독립자모 NULL {jamo_count:,}건 | {elapsed:.2f}s")
         if elapsed > 0 and total > 0:
-            print(f"   처리량: {total / elapsed:.0f}건/초")
-        print(f"{'='*65}")
+            logger.info(f"   처리량: {total / elapsed:.0f}건/초")
+        logger.info("=" * 65)
 
         return {"nfd_fixed": nfd_count, "jamo_nulled": jamo_count}
 
@@ -96,7 +99,7 @@ class KoreanNormalizer:
 
         최적화: NFD 패턴이 포함된 행만 DB에서 조회하여 처리량 최소화.
         """
-        print("\n[Step 1] NFD → NFC 정규화...")
+        logger.info("[Step 1] NFD → NFC 정규화...")
 
         # NFD 패턴이 있는 행 수 먼저 확인
         nfd_count_df = self.db.execute(
@@ -104,10 +107,10 @@ class KoreanNormalizer:
             f"WHERE `{column}` REGEXP '{_NFD_MYSQL_REGEXP}'"
         )
         nfd_total_count = nfd_count_df['cnt'].iloc[0]
-        print(f"   NFD 포함 레코드: {nfd_total_count:,}건")
+        logger.info(f"   NFD 포함 레코드: {nfd_total_count:,}건")
 
         if nfd_total_count == 0:
-            print(f"   ✅ NFD 정규화: 0건 (NFD 없음)")
+            logger.info(f"   ✅ NFD 정규화: 0건 (NFD 없음)")
             return 0
 
         # NFD가 있는 행만 청크로 읽어서 처리
@@ -140,10 +143,10 @@ class KoreanNormalizer:
             nfd_fixed += len(df)
             processed += len(df)
 
-            print(f"   진행: {nfd_fixed:,}/{nfd_total_count:,} "
-                  f"({nfd_fixed / nfd_total_count * 100:.1f}%)")
+            logger.info(f"   진행: {nfd_fixed:,}/{nfd_total_count:,} "
+                       f"({nfd_fixed / nfd_total_count * 100:.1f}%)")
 
-        print(f"   ✅ NFD 정규화: {nfd_fixed:,}건")
+        logger.info(f"   ✅ NFD 정규화: {nfd_fixed:,}건")
         return nfd_fixed
 
     def _bulk_update(self, table: str, column: str, pk: str, df) -> None:
@@ -161,7 +164,7 @@ class KoreanNormalizer:
             df['_nfc'].values,
         ))
 
-        raw_conn = self.db._engine.raw_connection()
+        raw_conn = self.db.engine.raw_connection()
         try:
             cursor = raw_conn.cursor()
 
@@ -198,22 +201,22 @@ class KoreanNormalizer:
 
     def _null_standalone_jamo(self, table: str, column: str) -> int:
         """독립 자모(ㄱ-ㅎ, ㅏ-ㅣ) 포함 레코드를 NULL 처리."""
-        print("\n[Step 2] 독립 자모 → NULL...")
+        logger.info("[Step 2] 독립 자모 → NULL...")
 
         count = self.db.execute(
             f"SELECT COUNT(*) AS cnt FROM {table} "
             f"WHERE `{column}` REGEXP '{_STANDALONE_JAMO_REGEXP}'"
         )['cnt'].iloc[0]
 
-        print(f"   독립 자모 포함: {count:,}건")
+        logger.info(f"   독립 자모 포함: {count:,}건")
 
         if count > 0:
             self.db.execute(
                 f"UPDATE {table} SET `{column}` = NULL "
                 f"WHERE `{column}` REGEXP '{_STANDALONE_JAMO_REGEXP}'"
             )
-            print(f"   ✅ NULL 처리 완료")
+            logger.info(f"   ✅ NULL 처리 완료")
         else:
-            print(f"   ✅ 독립 자모 없음")
+            logger.info(f"   ✅ 독립 자모 없음")
 
         return count

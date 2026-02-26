@@ -31,12 +31,13 @@ Usage:
 """
 
 import argparse
-import importlib.util
 import logging
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+from config import step
+from helpers import import_korean_module, run_parallel
 
 # 프로젝트 루트
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -114,22 +115,19 @@ def step_copy_tables(db: NcpDB, table_name: str,
     logger.info(f"  복사 완료: {dst}")
 
 
+@step("Step 0: 테이블 복사")
 def step_copy(db: NcpDB, common_table: str, review_table: str | None,
               source_db: str = SOURCE_DB, dest_db: str = DEST_DB,
               common: bool = True, review: bool = True) -> None:
     """Step 0: merchant_mart → merchant_store 테이블 복사 (병렬)"""
     logger.info("Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)")
 
-    futures = {}
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        if common:
-            futures[ex.submit(_copy_with_own_db, common_table, source_db, dest_db)] = "부가정보"
-        if review and review_table:
-            futures[ex.submit(_copy_with_own_db, review_table, source_db, dest_db)] = "평가정보"
-        for f in as_completed(futures):
-            label = futures[f]
-            f.result()
-            logger.info(f"  {label} 복사 완료")
+    tasks = {}
+    if common:
+        tasks["부가정보"] = (_copy_with_own_db, (common_table, source_db, dest_db))
+    if review and review_table:
+        tasks["평가정보"] = (_copy_with_own_db, (review_table, source_db, dest_db))
+    run_parallel(tasks, on_complete=lambda lbl, _: logger.info(f"  {lbl} 복사 완료"))
 
 
 # ============================================================
@@ -148,6 +146,7 @@ def _needs_conversion(path: Path) -> bool:
     return any(name in xls.sheet_names for name in _MAPPING_SHEET_CANDIDATES)
 
 
+@step("Step 1: 마케팅 매핑")
 def step_marketing(db: NcpDB, rule_file: str, common_table: str,
                    chunk_size: int = 10000, num_workers: int = 8) -> dict:
     """kb_new_marketing 매핑 실행 (dest DB 테이블 대상)"""
@@ -163,10 +162,7 @@ def step_marketing(db: NcpDB, rule_file: str, common_table: str,
 
     # worker 모듈 동적 import (한글 파일명)
     worker_path = PROJECT_ROOT / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
-    spec = importlib.util.spec_from_file_location("KB마케팅신업종_매칭_worker", worker_path)
-    worker = importlib.util.module_from_spec(spec)
-    sys.modules["KB마케팅신업종_매칭_worker"] = worker
-    spec.loader.exec_module(worker)
+    worker = import_korean_module(worker_path)
 
     # 테이블 검증
     from kb_new_marketing.main import validate_target_table
@@ -178,7 +174,7 @@ def step_marketing(db: NcpDB, rule_file: str, common_table: str,
         target_table=common_table,
         chunk_size=chunk_size,
         num_workers=num_workers,
-        engine=db._engine,
+        engine=db.engine,
     )
 
     summary = result.get("summary", {})
@@ -192,95 +188,24 @@ def step_marketing(db: NcpDB, rule_file: str, common_table: str,
 # Step 2: 바이트 검증 / 한글 정규화 / 데이터 품질 정제
 # ============================================================
 def step_postprocess_common(db: NcpDB, common_table: str,
-                            byte_columns: dict = None,
-                            byte_limits: dict = None,
-                            comma_cols: set = None,
+                            spec: 'ByteSpec' = None,
                             normalize_col: str = "왓섭_대표메뉴명",
                             pk: str = "가맹점번호") -> dict:
     """부가정보 후처리"""
     logger.info("Step 2-a: 부가정보 후처리")
 
     from max_byte import Postprocessor
+    from config import DEFAULT_BYTE_SPEC
 
-    if byte_columns is None:
-        byte_columns = {
-            "기준년월": "기준년월_이슈",
-            "가맹점번호": "가맹점번호_이슈",
-            "왓섭_사업자등록번호": "사업자등록번호_이슈",
-            "왓섭_도로명우편번호": "우편번호_이슈",
-            "왓섭_대분류_카테고리명": "대분류_이슈",
-            "왓섭_중분류_카테고리명": "중분류_이슈",
-            "왓섭_소분류_카테고리명": "소분류_이슈",
-            "왓섭_세분류_카테고리명": "세분류_이슈",
-            "왓섭_세세분류_카테고리명": "세세분류_이슈",
-            "왓섭_브랜드명": "브랜드명_이슈",
-            "왓섭_가맹점명": "가맹점명_이슈",
-            "왓섭_대표메뉴명": "대표메뉴명_이슈",
-            "왓섭_도로명주소": "도로명주소_이슈",
-            "왓섭_정기휴무일": "정기휴무일_이슈",
-            "왓섭_주요_해시태그": "해시태그_이슈",
-            "왓섭_가맹점대표연락처": "연락처_이슈",
-            "왓섭_월요일_영업시간": "월영업_이슈",
-            "왓섭_화요일_영업시간": "화영업_이슈",
-            "왓섭_수요일_영업시간": "수영업_이슈",
-            "왓섭_목요일_영업시간": "목영업_이슈",
-            "왓섭_금요일_영업시간": "금영업_이슈",
-            "왓섭_토요일_영업시간": "토영업_이슈",
-            "왓섭_일요일_영업시간": "일영업_이슈",
-            "왓섭_공휴일_영업시간": "공휴일영업_이슈",
-            "마케팅신업종대분류구분명": "마케팅대분류_이슈",
-            "마케팅신업종중분류구분명": "마케팅중분류_이슈",
-            "마케팅신업종세분류구분명": "마케팅세분류_이슈",
-            "마케팅신업종세세분류구분명": "마케팅세세분류_이슈",
-            "마케팅신업종세세분류구분코드": "마케팅코드_이슈",
-            "왓섭_표준산업분류코드": "표준산업분류_이슈",
-            "왓섭_카테고리코드": "카테고리코드_이슈",
-            "왓섭_브랜드코드": "브랜드코드_이슈",
-        }
-    if byte_limits is None:
-        byte_limits = {
-            "기준년월": 6,
-            "가맹점번호": 15,
-            "왓섭_사업자등록번호": 10,
-            "왓섭_도로명우편번호": 5,
-            "왓섭_대분류_카테고리명": 64,
-            "왓섭_중분류_카테고리명": 64,
-            "왓섭_소분류_카테고리명": 64,
-            "왓섭_세분류_카테고리명": 64,
-            "왓섭_세세분류_카테고리명": 64,
-            "왓섭_브랜드명": 64,
-            "왓섭_가맹점명": 128,
-            "왓섭_대표메뉴명": 128,
-            "왓섭_도로명주소": 256,
-            "왓섭_정기휴무일": 256,
-            "왓섭_주요_해시태그": 256,
-            "왓섭_가맹점대표연락처": 16,
-            "왓섭_월요일_영업시간": 32,
-            "왓섭_화요일_영업시간": 32,
-            "왓섭_수요일_영업시간": 32,
-            "왓섭_목요일_영업시간": 32,
-            "왓섭_금요일_영업시간": 32,
-            "왓섭_토요일_영업시간": 32,
-            "왓섭_일요일_영업시간": 32,
-            "왓섭_공휴일_영업시간": 32,
-            "마케팅신업종대분류구분명": 4000,
-            "마케팅신업종중분류구분명": 4000,
-            "마케팅신업종세분류구분명": 4000,
-            "마케팅신업종세세분류구분명": 4000,
-            "마케팅신업종세세분류구분코드": 4000,
-            "왓섭_표준산업분류코드": 5,
-            "왓섭_카테고리코드": 13,
-            "왓섭_브랜드코드": 13,
-        }
-    if comma_cols is None:
-        comma_cols = {"왓섭_대표메뉴명", "왓섭_정기휴무일", "왓섭_주요_해시태그"}
+    if spec is None:
+        spec = DEFAULT_BYTE_SPEC
 
     pp = Postprocessor(db)
     return pp.run(
         table=common_table,
-        byte_columns=byte_columns,
-        byte_limits=byte_limits,
-        comma_cols=comma_cols,
+        byte_columns=spec.byte_columns,
+        byte_limits=spec.byte_limits,
+        comma_cols=spec.comma_cols,
         normalize_col=normalize_col,
         pk=pk,
     )
@@ -310,6 +235,7 @@ def step_postprocess_review(db: NcpDB, review_table: str,
 # Step 0.5: 카테고리코드 검증 (DB 수정 없음, 리포트만)
 # Step 1(매핑) 전에 실행하여 카테고리 불일치를 사전에 확인
 # ============================================================
+@step("Step 0.5: 카테고리 검증")
 def step_validate_category(db: NcpDB, common_table: str,
                            category_csv: str,
                            migration_csv: str = None,
@@ -329,6 +255,7 @@ def step_validate_category(db: NcpDB, common_table: str,
 # ============================================================
 # Step 3: TXT/Excel 전달 파일 생성
 # ============================================================
+@step("Step 3: TXT 내보내기")
 def step_export(db: NcpDB, baseymd: str,
                 common_table: str | None = None,
                 review_table: str | None = None,
@@ -340,46 +267,36 @@ def step_export(db: NcpDB, baseymd: str,
 
     # txt 모듈 동적 import (한글 파일명)
     txt_path = PROJECT_ROOT / "txt" / "KB전달데이터_구분자변환.py"
-    spec = importlib.util.spec_from_file_location("KB전달데이터_구분자변환", txt_path)
-    txt_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(txt_mod)
+    txt_mod = import_korean_module(txt_path, register=False)
 
     # 공통/평가 TXT 병렬 내보내기 (각각 별도 DB 연결)
-    futures = {}
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        if common and common_table:
-            logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
-            futures[ex.submit(
-                _export_with_own_db,
-                txt_mod.process_common_data,
-                baseymd, output_dir,
-                table=common_table,
-                export_single=True,
-                export_split_txt_flag=export_split,
-                export_excel=export_excel,
-            )] = "부가정보"
-
-        if review and review_table:
-            logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
-            futures[ex.submit(
-                _export_with_own_db,
-                txt_mod.process_review_data,
-                baseymd, output_dir,
-                table=review_table,
-                export_single=True,
-                export_split_txt_flag=export_split,
-                export_excel=export_excel,
-            )] = "평가정보"
-
-        for f in as_completed(futures):
-            label = futures[f]
-            f.result()
-            logger.info(f"  {label} TXT 완료")
+    export_kwargs = dict(
+        export_single=True,
+        export_split_txt_flag=export_split,
+        export_excel=export_excel,
+    )
+    tasks = {}
+    if common and common_table:
+        logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
+        tasks["부가정보"] = (
+            _export_with_own_db,
+            (txt_mod.process_common_data, baseymd, output_dir),
+            dict(table=common_table, **export_kwargs),
+        )
+    if review and review_table:
+        logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
+        tasks["평가정보"] = (
+            _export_with_own_db,
+            (txt_mod.process_review_data, baseymd, output_dir),
+            dict(table=review_table, **export_kwargs),
+        )
+    run_parallel(tasks, on_complete=lambda lbl, _: logger.info(f"  {lbl} TXT 완료"))
 
 
 # ============================================================
 # Step 4: 이력 테이블 적재 (dat → merchant_store)
 # ============================================================
+@step("Step 4: 이력 적재")
 def step_save_history(baseymd: str, output_dir: str = "./output/KB국민카드",
                       common: bool = True, review: bool = True) -> dict:
     """Step 3에서 생성된 dat 파일을 이력 테이블에 적재."""
@@ -462,61 +379,50 @@ def run_pipeline(
 
         # Step 0: 원본 테이블 복사
         if 0 in steps:
-            t = time.time()
             step_copy(db, common_table, review_table,
                       source_db, dest_db, common, review)
-            logger.info(f"  Step 0 완료 ({time.time() - t:.1f}s)")
 
         # Step 0.5: 카테고리코드 검증 + 자동 수정 (Step 1 매핑 전에 실행)
         if 1 in steps and common and category_csv:
-            t = time.time()
-            cat_result = step_validate_category(
+            cat_sr = step_validate_category(
                 db, dest_common, category_csv, migration_csv=migration_csv
             )
-            fixed = cat_result.get('fixed_mismatched', 0) + cat_result.get('fixed_invalid', 0)
-            unresolved = cat_result.get('unresolved', 0)
+            fixed = cat_sr.data.get('fixed_mismatched', 0) + cat_sr.data.get('fixed_invalid', 0)
+            unresolved = cat_sr.data.get('unresolved', 0)
             if fixed > 0:
                 logger.info(f"  자동 수정 완료: {fixed}개 코드")
             if unresolved > 0:
                 logger.warning(f"  미해결: {unresolved}개 코드 (category_migration.csv 확인)")
                 logger.warning(f"  reports/카테고리코드_검증_리포트.xlsx '미해결' 시트 참고")
-            logger.info(f"  Step 0.5 완료 ({time.time() - t:.1f}s)")
 
         # Step 1: 마케팅신업종 매핑 (dest 테이블 대상)
         if 1 in steps:
             if not rule_file:
                 raise ValueError("Step 1 실행에는 --rule-file 이 필요합니다.")
-            t = time.time()
             step_marketing(db, rule_file, dest_common, chunk_size, num_workers)
-            logger.info(f"  Step 1 완료 ({time.time() - t:.1f}s)")
 
         # Step 2: 후처리 (dest 테이블 대상) — 공통/평가 병렬 실행 (각각 별도 DB 연결)
         if 2 in steps:
             t = time.time()
-            futures = {}
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                if common:
-                    futures[ex.submit(_run_with_own_db, step_postprocess_common, dest_common)] = "2-a"
-                if review and dest_review:
-                    futures[ex.submit(_run_with_own_db, step_postprocess_review, dest_review)] = "2-b"
-                for f in as_completed(futures):
-                    label = futures[f]
-                    f.result()  # 예외 전파
-                    logger.info(f"  Step {label} 완료 ({time.time() - t:.1f}s)")
+            pp_tasks = {}
+            if common:
+                pp_tasks["2-a"] = (_run_with_own_db, (step_postprocess_common, dest_common))
+            if review and dest_review:
+                pp_tasks["2-b"] = (_run_with_own_db, (step_postprocess_review, dest_review))
+            run_parallel(
+                pp_tasks,
+                on_complete=lambda lbl, _: logger.info(f"  Step {lbl} 완료 ({time.time() - t:.1f}s)"),
+            )
             logger.info(f"  Step 2 전체 완료 ({time.time() - t:.1f}s)")
 
         # Step 3: TXT 내보내기 (dest 테이블 대상)
         if 3 in steps:
-            t = time.time()
             step_export(db, baseymd, dest_common, dest_review,
                         output_dir, common, review)
-            logger.info(f"  Step 3 완료 ({time.time() - t:.1f}s)")
 
         # Step 4: 이력 테이블 적재 (dat → merchant_store 개별 테이블)
         if 4 in steps:
-            t = time.time()
             step_save_history(baseymd, output_dir, common, review)
-            logger.info(f"  Step 4 완료 ({time.time() - t:.1f}s)")
 
     elapsed = time.time() - total_start
     logger.info("=" * 70)

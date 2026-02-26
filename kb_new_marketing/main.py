@@ -40,6 +40,7 @@ if str(_current_dir) not in sys.path:
 
 from sqlalchemy import text
 from db_utils import NcpDB
+from helpers import parse_table_ref
 
 # 로깅 설정
 logging.basicConfig(
@@ -89,11 +90,10 @@ def validate_target_table(db_config: NcpDB, target_table: str, auto_create_colum
     logger.info("=" * 60)
 
     # 스키마/테이블 분리
-    if '.' not in target_table:
+    schema, table = parse_table_ref(target_table)
+    if schema is None:
         logger.error(f"테이블명 형식 오류: '{target_table}' (schema.table 형식 필요)")
         return False
-
-    schema, table = target_table.split('.', 1)
 
     # 테이블 컬럼 조회
     column_query = f"""
@@ -302,15 +302,10 @@ def main() -> int:
                 logger.info("Dry Run 모드: 테이블 검증만 완료했습니다.")
                 return 0
 
-            # Worker 모듈 import (한글 파일명이라 importlib 사용)
-            # sys.modules에 등록해야 multiprocessing pickle이 작동함
-            import importlib.util
+            # Worker 모듈 import (한글 파일명 → 공용 헬퍼)
+            from helpers import import_korean_module
             _worker_path = Path(__file__).resolve().parent / 'KB마케팅신업종_매칭_worker.py'
-            _module_name = 'KB마케팅신업종_매칭_worker'
-            _spec = importlib.util.spec_from_file_location(_module_name, _worker_path)
-            _worker = importlib.util.module_from_spec(_spec)
-            sys.modules[_module_name] = _worker
-            _spec.loader.exec_module(_worker)
+            _worker = import_korean_module(_worker_path)
             run_category_mapping = _worker.run_category_mapping
 
             # 매핑 실행
@@ -319,7 +314,7 @@ def main() -> int:
                 target_table=args.target_table,
                 chunk_size=args.chunk_size,
                 num_workers=args.workers,
-                engine=db_config._engine
+                engine=db_config.engine
             )
 
             # 결과 출력

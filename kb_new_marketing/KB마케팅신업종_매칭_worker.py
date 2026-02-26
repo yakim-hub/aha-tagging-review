@@ -105,6 +105,7 @@ if _current_dir not in sys.path:
     sys.path.insert(0, _current_dir)
 
 from db_utils import NcpDB
+from helpers import parse_table_ref
 
 
 # ============================================================
@@ -1317,13 +1318,13 @@ def update_database_in_batches(mappings, pk_column_name, target_table, batch_siz
         if _default_db_config is None:
             _default_db_config = NcpDB()
             _default_db_config.__enter__()
-        engine = _default_db_config._engine
+        engine = _default_db_config.engine
 
     # --------------------------------------------------------
     # Step 4-0: 대상 테이블 가맹점번호 인덱스 확인/생성
     # --------------------------------------------------------
     # UPDATE JOIN 성능을 위해 가맹점번호에 인덱스 필요
-    schema, table_name = target_table.split('.', 1)
+    schema, table_name = parse_table_ref(target_table)
     with engine.connect() as conn:
         idx_check = pd.read_sql(text(
             f"SHOW INDEX FROM {target_table} WHERE Column_name = '{pk_column_name}'"
@@ -1489,7 +1490,7 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
         if _default_db_config is None:
             _default_db_config = NcpDB()
             _default_db_config.__enter__()
-        engine = _default_db_config._engine
+        engine = _default_db_config.engine
 
     # 시작 로그
     logger.info("=" * 50)
@@ -1519,11 +1520,12 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     logger.info("=" * 50)
 
     # 가맹점명 컬럼 자동 판별 (테이블에 따라 왓섭_가맹점명 또는 가맹점명)
+    _schema, _tbl = parse_table_ref(target_table)
     with engine.connect() as conn:
         df_cols = pd.read_sql(text(
             f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE TABLE_SCHEMA = '{target_table.split('.')[0]}' "
-            f"AND TABLE_NAME = '{target_table.split('.')[1]}'"
+            f"WHERE TABLE_SCHEMA = '{_schema}' "
+            f"AND TABLE_NAME = '{_tbl}'"
         ), conn)
     existing_cols = set(df_cols['COLUMN_NAME'].tolist())
 

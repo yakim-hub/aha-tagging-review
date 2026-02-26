@@ -23,9 +23,14 @@ DB 연결 객체(execute 메서드)만 있으면 어디서든 사용 가능.
     over_count = ByteValidator.print_stats(db, table, "컬럼명", 128)
 """
 
+import logging
 import time
 from enum import Enum
 from typing import Optional
+
+from helpers import parse_table_ref
+
+logger = logging.getLogger(__name__)
 
 
 class TruncateStrategy(Enum):
@@ -64,7 +69,7 @@ class ByteValidator:
             초과 컬럼 별칭 리스트 (예: ['가맹점명_이슈', '주소_이슈'])
         """
         if not columns:
-            print("\n✅ 체크할 컬럼 없음")
+            logger.info("✅ 체크할 컬럼 없음")
             return []
 
         select_parts = []
@@ -85,9 +90,9 @@ class ByteValidator:
         issue_cols = issues[issues == 1].index.tolist()
 
         if issue_cols:
-            print(f"\n❌ 바이트 초과: {', '.join(issue_cols)}")
+            logger.warning(f"❌ 바이트 초과: {', '.join(issue_cols)}")
         else:
-            print("\n✅ 바이트 제한 통과")
+            logger.info("✅ 바이트 제한 통과")
 
         return issue_cols
 
@@ -99,9 +104,9 @@ class ByteValidator:
         cnt = over_df['cnt'].iloc[0]
 
         if cnt > 0:
-            print(f"\n❌ 바이트 초과: {col} ({cnt:,}건)")
+            logger.warning(f"❌ 바이트 초과: {col} ({cnt:,}건)")
         else:
-            print(f"\n✅ 바이트 제한 통과: {col}")
+            logger.info(f"✅ 바이트 제한 통과: {col}")
 
         return cnt
 
@@ -116,7 +121,7 @@ class ByteValidator:
         1차: 근사 절삭(limit//3 글자) → 2차: 1글자씩 미세 조정.
         PK가 있으면 초과 행만 대상으로 처리하여 풀스캔 회피.
         """
-        print(f"🔧 {col} | 바이트 기반 절삭 중... (limit: {limit})")
+        logger.info(f"🔧 {col} | 바이트 기반 절삭 중... (limit: {limit})")
 
         if pk is None:
             pk = self._detect_pk(table)
@@ -130,7 +135,7 @@ class ByteValidator:
                 f"SELECT `{pk}` FROM {table} WHERE LENGTH(`{col}`) > {limit}"
             )
             if over_df.empty:
-                print(f"✅ {col:25s} | 바이트절삭 | 초과 없음")
+                logger.info(f"✅ {col:25s} | 바이트절삭 | 초과 없음")
                 return 0
 
             pk_list = over_df[pk].tolist()
@@ -158,7 +163,7 @@ class ByteValidator:
                 trim_iters += 1
 
             elapsed = time.time() - start
-            print(f"✅ {col:25s} | 바이트절삭 | 수정: {len(pk_list):,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
+            logger.info(f"✅ {col:25s} | 바이트절삭 | 수정: {len(pk_list):,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
             return len(pk_list)
         else:
             # PK 없음 → 기존 풀스캔 방식
@@ -183,7 +188,7 @@ class ByteValidator:
 
             elapsed = time.time() - start
             total = initial + remaining
-            print(f"✅ {col:25s} | 바이트절삭 | 수정: {total:,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
+            logger.info(f"✅ {col:25s} | 바이트절삭 | 수정: {total:,}행 ({trim_iters}회 미세조정) | {elapsed:.2f}s")
             return total
 
     def fix_overflow(
@@ -235,10 +240,10 @@ class ByteValidator:
                 TruncateStrategy.COMMA_DELIMITED: "쉼표구분",
                 TruncateStrategy.CUSTOM_DELIMITER: f"{delimiter}구분",
             }.get(strategy, str(strategy))
-            print(f"✅ {col:25s} | {name} | 수정: {result:,}행 | {elapsed:.2f}s")
+            logger.info(f"✅ {col:25s} | {name} | 수정: {result:,}행 | {elapsed:.2f}s")
             return result
         except Exception as e:
-            print(f"❌ {col:25s} | 에러: {str(e)[:50]}")
+            logger.warning(f"❌ {col:25s} | 에러: {str(e)[:50]}")
             return 0
 
     def fix_overflow_iterative(
@@ -256,7 +261,7 @@ class ByteValidator:
 
         PK가 지정되면 초과 행을 PK로 특정하여 풀스캔을 회피한다.
         """
-        print(f"🔧 {col} | {delimiter} 구분자 기준 반복 절삭 중...")
+        logger.info(f"🔧 {col} | {delimiter} 구분자 기준 반복 절삭 중...")
 
         total_updated = 0
         dl = len(delimiter)
@@ -285,12 +290,12 @@ class ByteValidator:
                 if result == 0:
                     break
                 total_updated += result
-                print(f"  ↳ 반복 {i}: {result:,}행 수정 | {elapsed:.2f}s")
+                logger.info(f"  ↳ 반복 {i}: {result:,}행 수정 | {elapsed:.2f}s")
 
         # 폴백: 구분자 없는 건 → 바이트 기반 절삭
         self._fallback_byte_truncate(table, col, limit, pk)
 
-        print(f"✅ 총 {total_updated:,}행 수정 완료!")
+        logger.info(f"✅ 총 {total_updated:,}행 수정 완료!")
         return total_updated
 
     def _iterative_with_pk(
@@ -327,17 +332,13 @@ class ByteValidator:
 
             elapsed = time.time() - start
             total_updated += batch_updated
-            print(f"  ↳ 반복 {i}: {batch_updated:,}행 수정 | {elapsed:.2f}s")
+            logger.info(f"  ↳ 반복 {i}: {batch_updated:,}행 수정 | {elapsed:.2f}s")
 
         return total_updated
 
     def _detect_pk(self, table: str) -> str | None:
         """테이블의 PK 또는 유니크 컬럼 자동 감지."""
-        parts = table.split('.')
-        if len(parts) == 2:
-            schema, tbl = parts
-        else:
-            schema, tbl = None, table
+        schema, tbl = parse_table_ref(table)
 
         where = f"TABLE_NAME = '{tbl}'"
         if schema:
@@ -386,7 +387,7 @@ class ByteValidator:
                 )
 
             if len(pk_list) > 0:
-                print(f"  ↳ 구분자 없는 건 처리: {len(pk_list):,}행")
+                logger.info(f"  ↳ 구분자 없는 건 처리: {len(pk_list):,}행")
         else:
             self.db.execute(
                 f"UPDATE {table} SET `{col}` = LEFT(`{col}`, {approx_chars}) "
@@ -403,7 +404,7 @@ class ByteValidator:
                 for _ in range(100):
                     if self.db.execute(trim_q) == 0:
                         break
-                print(f"  ↳ 구분자 없는 건 처리: {remaining:,}행")
+                logger.info(f"  ↳ 구분자 없는 건 처리: {remaining:,}행")
 
     # ------------------------------------------------------------------
     # 통합 워크플로우
@@ -430,16 +431,16 @@ class ByteValidator:
         issue_cols = self.check_limits(table, columns, limits)
 
         if not issue_cols:
-            print("✅ 이슈 컬럼 없음 - UPDATE 불필요")
+            logger.info("✅ 이슈 컬럼 없음 - UPDATE 불필요")
             return
 
         alias_to_column = {v: k for k, v in columns.items()}
-        print(f"\n🔧 {len(issue_cols)}개 이슈 컬럼 처리 중...")
+        logger.info(f"🔧 {len(issue_cols)}개 이슈 컬럼 처리 중...")
 
         for issue_alias in issue_cols:
             col_name = alias_to_column.get(issue_alias)
             if not col_name:
-                print(f"⚠️ {issue_alias}: 매핑된 컬럼 없음")
+                logger.warning(f"⚠️ {issue_alias}: 매핑된 컬럼 없음")
                 continue
 
             limit = limits.get(col_name, 4000)
@@ -451,7 +452,7 @@ class ByteValidator:
             else:
                 self.fix_overflow_byte_aware(table, col_name, limit, pk=pk)
 
-        print(f"\n🏁 완료! {len(issue_cols)}개 컬럼 처리됨")
+        logger.info(f"🏁 완료! {len(issue_cols)}개 컬럼 처리됨")
 
     # ------------------------------------------------------------------
     # 통계
@@ -485,10 +486,10 @@ class ByteValidator:
         )
         over_count = over_df['cnt'].iloc[0]
 
-        print(f"\n📊 [UPDATE {section}] {column} 바이트 크기 통계")
-        print("=" * 60)
-        print(stats_df.to_string(index=False))
-        print(f"\n📊 {byte_limit}바이트 초과 건수: {over_count:,}건")
-        print("=" * 60)
+        logger.info(f"📊 [UPDATE {section}] {column} 바이트 크기 통계")
+        logger.info("=" * 60)
+        logger.info(stats_df.to_string(index=False))
+        logger.info(f"📊 {byte_limit}바이트 초과 건수: {over_count:,}건")
+        logger.info("=" * 60)
 
         return over_count
