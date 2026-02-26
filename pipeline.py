@@ -1,13 +1,18 @@
 """
 KB 왓섭 마트 데이터 파이프라인
 ==============================
-4단계 순차 실행:
-  Step 0: copy              → merchant_mart 원본 테이블을 merchant_store로 복사
-  Step 1: kb_new_marketing  → 마케팅신업종 카테고리 매핑 (공통정보)
-  Step 2: max_byte          → 바이트 검증 / 한글 정규화 / 데이터 품질 정제
-           2-a: 공통정보 후처리
-           2-b: 평가정보 후처리
-  Step 3: txt               → TXT/Excel 전달 파일 생성
+6단계 순차 실행:
+  Step 0:   copy              → merchant_mart 원본 테이블을 merchant_store로 복사
+  Step 0.5: category_validate → 카테고리코드 검증 (DB 수정 없음, 리포트만)
+  Step 1:   kb_new_marketing  → 마케팅신업종 카테고리 매핑 (공통정보)
+  Step 2:   max_byte          → 바이트 검증 / 한글 정규화 / 데이터 품질 정제
+             2-a: 공통정보 후처리
+             2-b: 평가정보 후처리
+  Step 3:   txt               → TXT/Excel 전달 파일 생성
+  Step 4:   history           → 이력 테이블 적재 (dat → merchant_store 개별 테이블)
+
+카테고리 검증(Step 0.5)은 매핑(Step 1) 전에 실행.
+불일치가 있으면 경고 후 사용자 확인을 거쳐 매핑 진행.
 
 원본(merchant_mart)은 읽기 전용, 모든 쓰기는 merchant_store 대상.
 
@@ -302,18 +307,23 @@ def step_postprocess_review(db: NcpDB, review_table: str,
 
 
 # ============================================================
-# Step 2.5: 카테고리코드 검증 (DB 수정 없음, 리포트만)
+# Step 0.5: 카테고리코드 검증 (DB 수정 없음, 리포트만)
+# Step 1(매핑) 전에 실행하여 카테고리 불일치를 사전에 확인
 # ============================================================
 def step_validate_category(db: NcpDB, common_table: str,
                            category_csv: str,
+                           migration_csv: str = None,
                            output_dir: str = "./reports") -> dict:
-    """카테고리코드 정합성 검증 (읽기 전용)."""
-    logger.info("Step 2.5: 카테고리코드 검증")
+    """카테고리코드 정합성 검증 + 자동 수정.
+
+    migration_csv가 있으면 폐지/미등록 코드도 자동 수정 시도.
+    """
+    logger.info("Step 0.5: 카테고리코드 검증 + 자동 수정")
 
     from max_byte.category_validator import CategoryValidator
 
-    validator = CategoryValidator(db, category_csv)
-    return validator.validate(common_table, output_dir)
+    validator = CategoryValidator(db, category_csv, migration_csv=migration_csv)
+    return validator.validate_and_fix(common_table, output_dir)
 
 
 # ============================================================
@@ -368,6 +378,25 @@ def step_export(db: NcpDB, baseymd: str,
 
 
 # ============================================================
+# Step 4: 이력 테이블 적재 (dat → merchant_store)
+# ============================================================
+def step_save_history(baseymd: str, output_dir: str = "./output/KB국민카드",
+                      common: bool = True, review: bool = True) -> dict:
+    """Step 3에서 생성된 dat 파일을 이력 테이블에 적재."""
+    logger.info("Step 4: 이력 테이블 적재")
+
+    from load_history import load_from_dat_files
+
+    result = load_from_dat_files(
+        baseymd=baseymd,
+        output_dir=output_dir,
+        load_common=common,
+        load_review=review,
+    )
+    return result
+
+
+# ============================================================
 # 파이프라인 메인
 # ============================================================
 def run_pipeline(
@@ -377,6 +406,7 @@ def run_pipeline(
     steps: list[int] = None,
     rule_file: str = None,
     category_csv: str = None,
+    migration_csv: str = None,
     source_db: str = SOURCE_DB,
     dest_db: str = DEST_DB,
     output_dir: str = "./output/KB국민카드",
@@ -388,7 +418,8 @@ def run_pipeline(
     """
     전체 파이프라인 실행.
 
-    - Step 0: merchant_mart(source) → merchant_store(dest) 테이블 복사
+    - Step 0:   merchant_mart(source) → merchant_store(dest) 테이블 복사
+    - Step 0.5: 카테고리코드 검증 + 자동 수정 (--category-csv 옵션 시, Step 1 전에 실행)
     - Step 1~3: merchant_store(dest) 테이블 대상으로 매핑/후처리/내보내기
 
     Args:
@@ -397,7 +428,8 @@ def run_pipeline(
         review_table: 테이블명 (스키마 제외)
         steps: 실행할 단계 리스트 (기본: [0,1,2,3] 전체)
         rule_file: 마케팅신업종 룰 파일 경로 (Step 1 필요)
-        category_csv: 카테고리 마스터 CSV 경로 (Step 2.5 검증용)
+        category_csv: 카테고리 마스터 CSV 경로 (Step 0.5 검증용, Step 1 전에 실행)
+        migration_csv: 카테고리 이전 매핑 CSV 경로 (폐지/미등록 코드 → 신규 코드)
         source_db: 원본 DB (기본: merchant_mart)
         dest_db: 대상 DB (기본: merchant_store)
         output_dir: TXT 출력 디렉토리
@@ -407,7 +439,7 @@ def run_pipeline(
         review: 평가정보 처리 여부
     """
     if steps is None:
-        steps = [0, 1, 2, 3]
+        steps = [0, 1, 2, 3, 4]
 
     # dest DB 기준 정규화된 테이블명 (Step 1~3에서 사용)
     dest_common = f"{dest_db}.{common_table}"
@@ -435,6 +467,21 @@ def run_pipeline(
                       source_db, dest_db, common, review)
             logger.info(f"  Step 0 완료 ({time.time() - t:.1f}s)")
 
+        # Step 0.5: 카테고리코드 검증 + 자동 수정 (Step 1 매핑 전에 실행)
+        if 1 in steps and common and category_csv:
+            t = time.time()
+            cat_result = step_validate_category(
+                db, dest_common, category_csv, migration_csv=migration_csv
+            )
+            fixed = cat_result.get('fixed_mismatched', 0) + cat_result.get('fixed_invalid', 0)
+            unresolved = cat_result.get('unresolved', 0)
+            if fixed > 0:
+                logger.info(f"  자동 수정 완료: {fixed}개 코드")
+            if unresolved > 0:
+                logger.warning(f"  미해결: {unresolved}개 코드 (category_migration.csv 확인)")
+                logger.warning(f"  reports/카테고리코드_검증_리포트.xlsx '미해결' 시트 참고")
+            logger.info(f"  Step 0.5 완료 ({time.time() - t:.1f}s)")
+
         # Step 1: 마케팅신업종 매핑 (dest 테이블 대상)
         if 1 in steps:
             if not rule_file:
@@ -458,18 +505,18 @@ def run_pipeline(
                     logger.info(f"  Step {label} 완료 ({time.time() - t:.1f}s)")
             logger.info(f"  Step 2 전체 완료 ({time.time() - t:.1f}s)")
 
-        # Step 2.5: 카테고리코드 검증 (공통정보만, DB 수정 없음)
-        if 2 in steps and common and category_csv:
-            t = time.time()
-            step_validate_category(db, dest_common, category_csv)
-            logger.info(f"  Step 2.5 완료 ({time.time() - t:.1f}s)")
-
         # Step 3: TXT 내보내기 (dest 테이블 대상)
         if 3 in steps:
             t = time.time()
             step_export(db, baseymd, dest_common, dest_review,
                         output_dir, common, review)
             logger.info(f"  Step 3 완료 ({time.time() - t:.1f}s)")
+
+        # Step 4: 이력 테이블 적재 (dat → merchant_store 개별 테이블)
+        if 4 in steps:
+            t = time.time()
+            step_save_history(baseymd, output_dir, common, review)
+            logger.info(f"  Step 4 완료 ({time.time() - t:.1f}s)")
 
     elapsed = time.time() - total_start
     logger.info("=" * 70)
@@ -515,12 +562,14 @@ def main():
                         help="공통정보 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)")
     parser.add_argument("--review-table", default=None,
                         help="평가정보 테이블명 (스키마 제외)")
-    parser.add_argument("--steps", nargs="+", type=int, default=[0, 1, 2, 3],
-                        help="실행할 단계 (기본: 0 1 2 3)")
+    parser.add_argument("--steps", nargs="+", type=int, default=[0, 1, 2, 3, 4],
+                        help="실행할 단계 (기본: 0 1 2 3 4)")
     parser.add_argument("--rule-file", default=None,
                         help="마케팅신업종 룰 파일 경로 (Step 1 필요)")
     parser.add_argument("--category-csv", default=None,
-                        help="카테고리 마스터 CSV 경로 (Step 2.5 검증용)")
+                        help="카테고리 마스터 CSV 경로 (Step 0.5 검증용, Step 1 전에 실행)")
+    parser.add_argument("--migration-csv", default=None,
+                        help="카테고리 이전 매핑 CSV (폐지/미등록 코드 → 신규 코드)")
     parser.add_argument("--source-db", default=SOURCE_DB,
                         help=f"원본 DB (기본: {SOURCE_DB})")
     parser.add_argument("--dest-db", default=DEST_DB,
@@ -549,6 +598,7 @@ def main():
             steps=args.steps,
             rule_file=args.rule_file,
             category_csv=args.category_csv,
+            migration_csv=args.migration_csv,
             source_db=args.source_db,
             dest_db=args.dest_db,
             output_dir=args.output_dir,

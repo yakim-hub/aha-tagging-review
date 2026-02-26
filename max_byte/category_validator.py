@@ -1,25 +1,37 @@
 """
-카테고리코드 검증 모듈
-=====================
+카테고리코드 검증 및 자동 수정 모듈
+====================================
 왓섭 카테고리 마스터 CSV와 DB 테이블의 카테고리 데이터를 대조하여
-정합성 문제를 리포트. DB 데이터는 수정하지 않음.
+정합성 문제를 검증하고 자동 수정.
 
 검증 항목:
 1. 미등록 코드: DB에는 있지만 CSV 마스터에 없는 카테고리코드
 2. 폐지 코드: DB에 있는 카테고리코드가 CSV에서 사용여부=N
 3. 카테고리명 불일치: 코드는 매칭되지만 카테고리명(대/중/소/세/세세)이 다른 건
 
+자동 수정:
+- 카테고리명 불일치 → 마스터 CSV 기준으로 DB UPDATE
+- 폐지/미등록 코드 → 이전 매핑 CSV(category_migration.csv)로 신규 코드로 UPDATE
+- 이전 매핑이 없는 코드 → 리포트에 "미해결" 표시
+
 사용법:
     from max_byte.category_validator import CategoryValidator
 
-    validator = CategoryValidator(db, "ws_categories_20260223.csv")
+    # 검증만 (읽기 전용)
+    validator = CategoryValidator(db, "ws_categories.csv")
     result = validator.validate("merchant_store.kb_왓섭_공통정보_2월전달용")
+
+    # 검증 + 자동 수정
+    validator = CategoryValidator(db, "ws_categories.csv",
+                                  migration_csv="category_migration.csv")
+    result = validator.validate_and_fix("merchant_store.kb_왓섭_공통정보_2월전달용")
 """
 
 import time
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import text
 
 
 # CSV → DB 컬럼 매핑
@@ -33,11 +45,12 @@ _LEVEL_MAP = {
 
 
 class CategoryValidator:
-    """카테고리코드 정합성 검증기. DB는 읽기 전용."""
+    """카테고리코드 정합성 검증 및 자동 수정기."""
 
-    def __init__(self, db, csv_path: str):
+    def __init__(self, db, csv_path: str, migration_csv: str = None):
         self.db = db
         self.master = self._load_master(csv_path)
+        self.migration = self._load_migration(migration_csv) if migration_csv else {}
 
     def _load_master(self, csv_path: str) -> pd.DataFrame:
         """CSV 마스터를 로드하여 코드 기준 dict-like 구조로 준비."""
@@ -47,15 +60,33 @@ class CategoryValidator:
               f"(Y={len(df[df['사용여부'] == 'Y']):,} / N={len(df[df['사용여부'] == 'N']):,})")
         return df.set_index("왓섭_카테고리코드")
 
-    def validate(self, table: str, output_dir: str = "reports") -> dict:
-        """카테고리코드 검증 실행.
+    def _load_migration(self, csv_path: str) -> dict:
+        """이전 매핑 CSV를 로드하여 {구_코드: 신_코드} dict 반환."""
+        path = Path(csv_path)
+        if not path.exists():
+            print(f"   ⚠️ 이전 매핑 CSV 없음: {csv_path}")
+            return {}
+        df = pd.read_csv(path, dtype=str)
+        df = df.dropna(subset=["매핑전_카테고리코드", "매핑후_카테고리코드"])
+        if df.empty:
+            print(f"   이전 매핑 CSV 로드: 0건 (빈 파일)")
+            return {}
+        migration = dict(zip(df["매핑전_카테고리코드"], df["매핑후_카테고리코드"]))
+        print(f"   이전 매핑 CSV 로드: {len(migration):,}건")
+        return migration
 
-        Args:
-            table: 대상 테이블명 (schema.table)
-            output_dir: 리포트 저장 디렉토리
+    # ------------------------------------------------------------------
+    # 검증 (읽기 전용) — 기존 로직 유지
+    # ------------------------------------------------------------------
+    def validate(self, table: str, output_dir: str = "reports") -> dict:
+        """카테고리코드 검증 실행 (읽기 전용).
 
         Returns:
-            {"unregistered": int, "deprecated": int, "mismatched": int}
+            {
+                "unregistered": int, "deprecated": int, "mismatched": int,
+                "unregistered_df": DataFrame, "deprecated_df": DataFrame,
+                "mismatched_df": DataFrame, "db_categories": DataFrame,
+            }
         """
         print(f"\n{'='*65}")
         print(f"🔍 카테고리코드 검증 시작")
@@ -78,23 +109,12 @@ class CategoryValidator:
 
         elapsed = time.time() - start
 
-        # 리포트 저장
-        report_path = None
-        if len(unregistered) > 0 or len(deprecated) > 0 or len(mismatched) > 0:
-            report_path = self._save_report(
-                unregistered, deprecated, mismatched, output_dir
-            )
-
         # 결과 요약
         print(f"\n{'─'*65}")
         print(f"📊 검증 결과 요약")
         print(f"   미등록 코드: {len(unregistered):,}건")
         print(f"   폐지 코드 (사용여부=N): {len(deprecated):,}건")
         print(f"   카테고리명 불일치: {len(mismatched):,}건")
-        if report_path:
-            print(f"   📄 리포트: {report_path}")
-        else:
-            print(f"   ✅ 이상 없음")
         print(f"   소요: {elapsed:.2f}s")
         print(f"{'='*65}")
 
@@ -102,8 +122,253 @@ class CategoryValidator:
             "unregistered": len(unregistered),
             "deprecated": len(deprecated),
             "mismatched": len(mismatched),
+            "unregistered_df": unregistered,
+            "deprecated_df": deprecated,
+            "mismatched_df": mismatched,
+            "db_categories": db_categories,
         }
 
+    # ------------------------------------------------------------------
+    # 검증 + 자동 수정
+    # ------------------------------------------------------------------
+    def validate_and_fix(self, table: str, output_dir: str = "reports") -> dict:
+        """카테고리코드 검증 후 자동 수정 실행.
+
+        1. 카테고리명 불일치 → 마스터 기준으로 UPDATE
+        2. 폐지/미등록 코드 → 이전 매핑 CSV 기준으로 UPDATE
+        3. 수정 불가 건 → 리포트에 "미해결" 표시
+
+        Returns:
+            {"unregistered": int, "deprecated": int, "mismatched": int,
+             "fixed_mismatched": int, "fixed_invalid": int, "unresolved": int}
+        """
+        result = self.validate(table, output_dir)
+
+        # 검증 결과가 비어있으면 수정할 것 없음
+        total_issues = result.get("unregistered", 0) + result.get("deprecated", 0) + result.get("mismatched", 0)
+        if total_issues == 0:
+            print("\n✅ 수정할 항목 없음")
+            return result
+
+        print(f"\n{'='*65}")
+        print(f"🔧 자동 수정 시작")
+        print(f"{'='*65}")
+
+        fix_start = time.time()
+        fixed_records = []     # 수정 완료 기록
+        unresolved_records = []  # 미해결 기록
+
+        # 1) 카테고리명 불일치 수정
+        mismatched_df = result.get("mismatched_df", pd.DataFrame())
+        fixed_mismatched = 0
+        if not mismatched_df.empty:
+            fixed_mismatched, fixed_m = self._fix_mismatched(table, mismatched_df)
+            fixed_records.extend(fixed_m)
+
+        # 2) 폐지/미등록 코드 수정
+        deprecated_df = result.get("deprecated_df", pd.DataFrame())
+        unregistered_df = result.get("unregistered_df", pd.DataFrame())
+        fixed_invalid, fixed_i, unresolved_i = self._fix_invalid_codes(
+            table, deprecated_df, unregistered_df
+        )
+        fixed_records.extend(fixed_i)
+        unresolved_records.extend(unresolved_i)
+
+        fix_elapsed = time.time() - fix_start
+
+        # 리포트 저장
+        report_path = self._save_report(
+            unregistered_df, deprecated_df, mismatched_df, output_dir,
+            fixed_records=fixed_records,
+            unresolved_records=unresolved_records,
+        )
+
+        # 수정 결과 요약
+        print(f"\n{'─'*65}")
+        print(f"📊 수정 결과 요약")
+        print(f"   카테고리명 불일치 수정: {fixed_mismatched:,}개 코드")
+        print(f"   폐지/미등록 코드 수정: {fixed_invalid:,}개 코드")
+        print(f"   미해결 (이전 매핑 필요): {len(unresolved_records):,}개 코드")
+        if report_path:
+            print(f"   📄 리포트: {report_path}")
+        print(f"   소요: {fix_elapsed:.2f}s")
+        print(f"{'='*65}")
+
+        return {
+            "unregistered": result["unregistered"],
+            "deprecated": result["deprecated"],
+            "mismatched": result["mismatched"],
+            "fixed_mismatched": fixed_mismatched,
+            "fixed_invalid": fixed_invalid,
+            "unresolved": len(unresolved_records),
+        }
+
+    # ------------------------------------------------------------------
+    # 자동 수정: 카테고리명 불일치
+    # ------------------------------------------------------------------
+    def _fix_mismatched(self, table: str, mismatched_df: pd.DataFrame):
+        """카테고리명 불일치를 마스터 기준으로 UPDATE.
+
+        Returns:
+            (fixed_count, fixed_records_list)
+        """
+        print("\n[수정 1] 카테고리명 불일치 수정...")
+
+        codes = mismatched_df["왓섭_카테고리코드"].unique()
+        fixed_count = 0
+        fixed_records = []
+
+        with self.db._engine.begin() as conn:
+            for code in codes:
+                if code not in self.master.index:
+                    continue
+                master_row = self.master.loc[code]
+
+                # 마스터에서 5단계 카테고리명 추출
+                vals = {}
+                for csv_col, db_col in _LEVEL_MAP.items():
+                    v = str(master_row[csv_col]).strip()
+                    vals[db_col] = v if v and v != "nan" else None
+
+                # SET 절 구성
+                set_parts = []
+                for db_col, val in vals.items():
+                    if val is None:
+                        set_parts.append(f"`{db_col}` = NULL")
+                    else:
+                        escaped = val.replace("'", "''")
+                        set_parts.append(f"`{db_col}` = '{escaped}'")
+
+                sql = f"UPDATE {table} SET {', '.join(set_parts)} WHERE 왓섭_카테고리코드 = '{code}'"
+                result = conn.execute(text(sql))
+                affected = result.rowcount
+
+                if affected > 0:
+                    fixed_count += 1
+                    # 변경 상세 기록
+                    code_mismatches = mismatched_df[mismatched_df["왓섭_카테고리코드"] == code]
+                    changes = "; ".join(
+                        f"{r['단계']}: '{r['DB값']}'→'{r['마스터값']}'"
+                        for _, r in code_mismatches.iterrows()
+                    )
+                    fixed_records.append({
+                        "유형": "카테고리명불일치",
+                        "카테고리코드": code,
+                        "변경내용": changes,
+                        "영향행수": affected,
+                    })
+                    print(f"   ✅ {code}: {affected:,}행 수정 ({changes})")
+
+        print(f"   카테고리명 불일치 수정 완료: {fixed_count}개 코드")
+        return fixed_count, fixed_records
+
+    # ------------------------------------------------------------------
+    # 자동 수정: 폐지/미등록 코드
+    # ------------------------------------------------------------------
+    def _fix_invalid_codes(self, table: str,
+                           deprecated_df: pd.DataFrame,
+                           unregistered_df: pd.DataFrame):
+        """폐지/미등록 코드를 이전 매핑 CSV 기준으로 UPDATE.
+
+        Returns:
+            (fixed_count, fixed_records_list, unresolved_records_list)
+        """
+        print("\n[수정 2] 폐지/미등록 코드 수정...")
+
+        # 폐지 + 미등록 코드 합치기
+        invalid_codes = set()
+        code_type = {}  # 코드 → "폐지" / "미등록"
+
+        if not deprecated_df.empty:
+            for code in deprecated_df["왓섭_카테고리코드"].unique():
+                invalid_codes.add(code)
+                code_type[code] = "폐지"
+
+        if not unregistered_df.empty:
+            for code in unregistered_df["왓섭_카테고리코드"].unique():
+                invalid_codes.add(code)
+                code_type[code] = "미등록"
+
+        if not invalid_codes:
+            print("   수정 대상 없음")
+            return 0, [], []
+
+        fixed_count = 0
+        fixed_records = []
+        unresolved_records = []
+
+        with self.db._engine.begin() as conn:
+            for code in sorted(invalid_codes):
+                typ = code_type[code]
+
+                # 이전 매핑 CSV에서 신규 코드 조회
+                new_code = self.migration.get(code)
+                if not new_code:
+                    # 건수 조회
+                    all_codes_df = pd.concat([deprecated_df, unregistered_df], ignore_index=True)
+                    code_rows = all_codes_df[all_codes_df["왓섭_카테고리코드"] == code]
+                    cnt = code_rows["건수"].sum() if not code_rows.empty else 0
+                    unresolved_records.append({
+                        "유형": typ,
+                        "매핑전_카테고리코드": code,
+                        "사유": f"이전 매핑 CSV에 없음 (category_migration.csv에 매핑전/매핑후 추가 필요)",
+                        "영향행수": int(cnt),
+                    })
+                    print(f"   ⚠️ {code} ({typ}): 이전 매핑 없음 → 미해결")
+                    continue
+
+                # 신규 코드가 마스터에 유효한지 검증
+                if new_code not in self.master.index:
+                    unresolved_records.append({
+                        "유형": typ,
+                        "매핑전_카테고리코드": code,
+                        "사유": f"신규코드 {new_code}가 마스터에 없음",
+                        "영향행수": 0,
+                    })
+                    print(f"   ⚠️ {code} ({typ}): 신규코드 {new_code}가 마스터에 미등록")
+                    continue
+
+                new_master = self.master.loc[new_code]
+                if new_master["사용여부"] != "Y":
+                    unresolved_records.append({
+                        "유형": typ,
+                        "매핑전_카테고리코드": code,
+                        "사유": f"신규코드 {new_code}도 사용여부=N (폐지)",
+                        "영향행수": 0,
+                    })
+                    print(f"   ⚠️ {code} ({typ}): 신규코드 {new_code}도 폐지됨")
+                    continue
+
+                # UPDATE 실행: 코드 + 5단계 카테고리명
+                set_parts = [f"왓섭_카테고리코드 = '{new_code}'"]
+                for csv_col, db_col in _LEVEL_MAP.items():
+                    v = str(new_master[csv_col]).strip()
+                    if v and v != "nan":
+                        escaped = v.replace("'", "''")
+                        set_parts.append(f"`{db_col}` = '{escaped}'")
+                    else:
+                        set_parts.append(f"`{db_col}` = NULL")
+
+                sql = f"UPDATE {table} SET {', '.join(set_parts)} WHERE 왓섭_카테고리코드 = '{code}'"
+                result = conn.execute(text(sql))
+                affected = result.rowcount
+
+                if affected > 0:
+                    fixed_count += 1
+                    fixed_records.append({
+                        "유형": typ,
+                        "카테고리코드": f"{code} → {new_code}",
+                        "변경내용": f"코드+카테고리명 이전 ({typ}→유효)",
+                        "영향행수": affected,
+                    })
+                    print(f"   ✅ {code} → {new_code} ({typ}): {affected:,}행 수정")
+
+        print(f"   폐지/미등록 수정 완료: {fixed_count}개 코드, 미해결: {len(unresolved_records)}개")
+        return fixed_count, fixed_records, unresolved_records
+
+    # ------------------------------------------------------------------
+    # DB 조회 및 검증 헬퍼 (기존 로직 유지)
+    # ------------------------------------------------------------------
     def _load_db_categories(self, table: str) -> pd.DataFrame:
         """DB에서 카테고리코드별 고유 조합을 추출."""
         query = f"""
@@ -252,11 +517,23 @@ class CategoryValidator:
 
         return result_df
 
+    # ------------------------------------------------------------------
+    # 리포트 저장
+    # ------------------------------------------------------------------
     def _save_report(self, unregistered: pd.DataFrame,
                      deprecated: pd.DataFrame,
                      mismatched: pd.DataFrame,
-                     output_dir: str) -> str:
+                     output_dir: str,
+                     fixed_records: list = None,
+                     unresolved_records: list = None) -> str:
         """검증 결과를 Excel 리포트로 저장."""
+        has_issues = len(unregistered) > 0 or len(deprecated) > 0 or len(mismatched) > 0
+        has_fixes = (fixed_records and len(fixed_records) > 0)
+        has_unresolved = (unresolved_records and len(unresolved_records) > 0)
+
+        if not has_issues and not has_fixes and not has_unresolved:
+            return None
+
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         report_path = str(Path(output_dir) / "카테고리코드_검증_리포트.xlsx")
 
@@ -267,5 +544,13 @@ class CategoryValidator:
                 deprecated.to_excel(writer, sheet_name="폐지코드", index=False)
             if len(mismatched) > 0:
                 mismatched.to_excel(writer, sheet_name="카테고리명불일치", index=False)
+            if has_fixes:
+                pd.DataFrame(fixed_records).to_excel(
+                    writer, sheet_name="수정완료", index=False
+                )
+            if has_unresolved:
+                pd.DataFrame(unresolved_records).to_excel(
+                    writer, sheet_name="미해결", index=False
+                )
 
         return report_path

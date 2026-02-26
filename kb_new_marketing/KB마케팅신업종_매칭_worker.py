@@ -641,6 +641,435 @@ def _load_fallback_mappings():
     return mappings
 
 
+def _write_formatted_report(report_df, report_path,
+                            fallback_detail_df=None, unmatched_detail_df=None):
+    """매핑 요청 리포트를 서식 적용하여 엑셀로 저장.
+
+    타이틀, 요약, 조치 안내, 그룹 헤더, 색상 구분 등을 포함하여
+    사무직 담당자가 바로 이해하고 조치할 수 있는 형태로 생성.
+
+    Args:
+        report_df: 카테고리별 요약 DataFrame (시트1)
+        report_path: 저장 경로
+        fallback_detail_df: 임시매핑 가맹점 개별 목록 DataFrame (시트2)
+        unmatched_detail_df: 미매칭 가맹점 개별 목록 DataFrame (시트2)
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    from datetime import datetime
+
+    # ── 스타일 정의 ──
+    THIN_BORDER = Border(
+        left=Side(style="thin", color="B4C6E7"),
+        right=Side(style="thin", color="B4C6E7"),
+        top=Side(style="thin", color="B4C6E7"),
+        bottom=Side(style="thin", color="B4C6E7"),
+    )
+    TITLE_FILL = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    TITLE_FONT = Font(name="맑은 고딕", size=14, bold=True, color="FFFFFF")
+    SECTION_FILL = PatternFill(start_color="2E75B6", end_color="2E75B6", fill_type="solid")
+    SECTION_FONT = Font(name="맑은 고딕", size=11, bold=True, color="FFFFFF")
+    INFO_FONT = Font(name="맑은 고딕", size=10)
+    INFO_FONT_BOLD = Font(name="맑은 고딕", size=10, bold=True)
+    GROUP_WATSUB_FILL = PatternFill(start_color="D6E4F0", end_color="D6E4F0", fill_type="solid")
+    GROUP_MKT_FILL = PatternFill(start_color="FBE5D6", end_color="FBE5D6", fill_type="solid")
+    GROUP_ETC_FILL = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+    GROUP_FONT = Font(name="맑은 고딕", size=10, bold=True)
+    HEADER_FONT = Font(name="맑은 고딕", size=10, bold=True)
+    DATA_FONT = Font(name="맑은 고딕", size=10)
+    FILL_TEMP = PatternFill(start_color="DAEEF3", end_color="DAEEF3", fill_type="solid")
+    FILL_UNMATCHED = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    CENTER = Alignment(horizontal="center", vertical="center")
+    LEFT_CENTER = Alignment(horizontal="left", vertical="center")
+    RIGHT_CENTER = Alignment(horizontal="right", vertical="center")
+
+    # ── 통계 계산 ──
+    temp_mask = report_df['상태'] == '임시매핑'
+    unmatch_mask = report_df['상태'] == '미매칭'
+    temp_count = int(temp_mask.sum())
+    unmatch_count = int(unmatch_mask.sum())
+    temp_merchants = int(report_df.loc[temp_mask, '가맹점수'].sum()) if temp_count else 0
+    unmatch_merchants = int(report_df.loc[unmatch_mask, '가맹점수'].sum()) if unmatch_count else 0
+    total_count = len(report_df)
+    total_merchants = int(report_df['가맹점수'].sum())
+
+    # ── > 구분자 통합 컬럼 생성 (매핑문서와 동일 형식) ──
+    ws_cat_cols = ['왓섭_대분류', '왓섭_중분류', '왓섭_소분류', '왓섭_세분류', '왓섭_세세분류']
+    mkt_cat_cols = ['마케팅신업종_대분류', '마케팅신업종_중분류',
+                    '마케팅신업종_세분류', '마케팅신업종_세세분류']
+
+    def _join_cats(row, cols):
+        parts = [str(row[c]) for c in cols if c in row.index and row[c] not in ('', None)]
+        return '>'.join(parts)
+
+    report_df = report_df.copy()
+    report_df['왓섭_카테고리'] = report_df.apply(lambda r: _join_cats(r, ws_cat_cols), axis=1)
+    report_df['KB_마케팅신업종'] = report_df.apply(lambda r: _join_cats(r, mkt_cat_cols), axis=1)
+
+    # ── 워크북 생성 ──
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "매핑 요청 현황"
+    num_cols = 14  # A ~ N
+
+    def merge_row(row, text, font=INFO_FONT, fill=None, alignment=LEFT_CENTER, height=None):
+        """한 행 전체를 병합하고 텍스트/스타일 적용."""
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=num_cols)
+        cell = ws.cell(row=row, column=1, value=text)
+        cell.font = font
+        cell.alignment = alignment
+        if fill:
+            cell.fill = fill
+        if height:
+            ws.row_dimensions[row].height = height
+
+    # ── Row 1: 타이틀 ──
+    merge_row(1, "KB 마케팅신업종 매핑 요청 리포트",
+              font=TITLE_FONT, fill=TITLE_FILL, alignment=CENTER, height=36)
+
+    # ── Row 2: 생성일 ──
+    merge_row(2, f"  생성일: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+
+    # ── Row 4: 요약 섹션 ──
+    merge_row(4, "  요약", font=SECTION_FONT, fill=SECTION_FILL, height=24)
+    merge_row(5,
+              f"  임시매핑: {temp_count}건 ({temp_merchants:,} 가맹점)"
+              f" — 개발자가 임시로 지정한 매핑입니다. 정식 룰로 반영해 주세요.",
+              font=INFO_FONT)
+    merge_row(6,
+              f"  미매칭: {unmatch_count}건 ({unmatch_merchants:,} 가맹점)"
+              f" — 매핑 룰이 없는 카테고리입니다. 신규 매핑을 작성해 주세요.",
+              font=INFO_FONT)
+    merge_row(7,
+              f"  합계: {total_count}건 ({total_merchants:,} 가맹점)",
+              font=INFO_FONT_BOLD)
+
+    # ── Row 9: 조치 안내 ──
+    merge_row(9, "  조치 안내", font=SECTION_FONT, fill=SECTION_FILL, height=24)
+    merge_row(10,
+              "  [임시매핑]  아래 '왓섭_카테고리 → KB_마케팅신업종' 매핑을 검토하시고,"
+              " 매핑문서 '카테고리매핑_취합본_수정' 시트에 정식 룰로 추가해 주세요.",
+              fill=FILL_TEMP)
+    merge_row(11,
+              "  [미매칭]  아래 왓섭_카테고리에 대해"
+              " 매핑문서에 새로운 매핑 룰을 작성해 주세요. (KB_마케팅신업종 컬럼이 비어 있습니다)",
+              fill=FILL_UNMATCHED)
+
+    # ── Row 13: 그룹 헤더 ──
+    # A: 구분
+    c = ws.cell(row=13, column=1, value="구분")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_ETC_FILL, CENTER, THIN_BORDER
+    # B-C: 매핑문서 형식 (통합)
+    c = ws.cell(row=13, column=2, value="매핑문서 형식 (복사용)")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_ETC_FILL, CENTER, THIN_BORDER
+    ws.merge_cells("B13:C13")
+    ws.cell(row=13, column=3).border = THIN_BORDER
+    # D-H: 왓섭 카테고리
+    ws.merge_cells("D13:H13")
+    c = ws.cell(row=13, column=4, value="왓섭 카테고리 (현재 분류)")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_WATSUB_FILL, CENTER, THIN_BORDER
+    for col in range(5, 9):
+        ws.cell(row=13, column=col).border = THIN_BORDER
+    # I-M: 마케팅신업종
+    ws.merge_cells("I13:M13")
+    c = ws.cell(row=13, column=9, value="마케팅신업종 (매핑 대상)")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_MKT_FILL, CENTER, THIN_BORDER
+    for col in range(10, 14):
+        ws.cell(row=13, column=col).border = THIN_BORDER
+    # N: 영향도
+    c = ws.cell(row=13, column=14, value="영향도")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_ETC_FILL, CENTER, THIN_BORDER
+    ws.row_dimensions[13].height = 22
+
+    # ── Row 14: 컬럼 헤더 ──
+    friendly_headers = [
+        ("처리상태", GROUP_ETC_FILL),
+        ("왓섭_카테고리", GROUP_WATSUB_FILL),
+        ("KB_마케팅신업종", GROUP_MKT_FILL),
+        ("대분류", GROUP_WATSUB_FILL), ("중분류", GROUP_WATSUB_FILL),
+        ("소분류", GROUP_WATSUB_FILL), ("세분류", GROUP_WATSUB_FILL),
+        ("세세분류", GROUP_WATSUB_FILL),
+        ("대분류", GROUP_MKT_FILL), ("중분류", GROUP_MKT_FILL),
+        ("세분류", GROUP_MKT_FILL), ("세세분류", GROUP_MKT_FILL),
+        ("코드", GROUP_MKT_FILL),
+        ("가맹점수", GROUP_ETC_FILL),
+    ]
+    for col_idx, (name, fill) in enumerate(friendly_headers, 1):
+        c = ws.cell(row=14, column=col_idx, value=name)
+        c.font = HEADER_FONT
+        c.fill = fill
+        c.alignment = CENTER
+        c.border = THIN_BORDER
+    ws.row_dimensions[14].height = 20
+
+    # ── Row 15+: 데이터 ──
+    final_cols = ['상태', '왓섭_카테고리', 'KB_마케팅신업종',
+                  '왓섭_대분류', '왓섭_중분류', '왓섭_소분류',
+                  '왓섭_세분류', '왓섭_세세분류',
+                  '마케팅신업종_대분류', '마케팅신업종_중분류',
+                  '마케팅신업종_세분류', '마케팅신업종_세세분류',
+                  '마케팅신업종_세세코드', '가맹점수']
+    data_start = 15
+    for i, (_, row) in enumerate(report_df.iterrows()):
+        r = data_start + i
+        status = row['상태']
+        row_fill = FILL_TEMP if status == '임시매핑' else FILL_UNMATCHED
+        for j, col in enumerate(final_cols):
+            val = row.get(col, '')
+            c = ws.cell(row=r, column=j + 1, value=val)
+            c.font = DATA_FONT
+            c.fill = row_fill
+            c.border = THIN_BORDER
+            c.alignment = LEFT_CENTER
+            if col == '가맹점수':
+                c.number_format = '#,##0'
+                c.alignment = RIGHT_CENTER
+
+    # ── 상태 전환 구분선 (미매칭 → 임시매핑 경계) ──
+    if temp_count > 0 and unmatch_count > 0:
+        sep_border = Border(
+            left=Side(style="thin", color="B4C6E7"),
+            right=Side(style="thin", color="B4C6E7"),
+            top=Side(style="thin", color="B4C6E7"),
+            bottom=Side(style="medium", color="1F4E79"),
+        )
+        for r in range(data_start, data_start + len(report_df)):
+            cell_status = ws.cell(row=r, column=1).value
+            next_status = ws.cell(row=r + 1, column=1).value if r < data_start + len(report_df) - 1 else None
+            if cell_status != next_status and next_status is not None:
+                for col_idx in range(1, num_cols + 1):
+                    ws.cell(row=r, column=col_idx).border = sep_border
+
+    # ── 컬럼 너비 ──
+    col_widths = [12, 40, 40, 14, 18, 22, 14, 14, 12, 18, 14, 16, 10, 12]
+    for idx, w in enumerate(col_widths):
+        ws.column_dimensions[get_column_letter(idx + 1)].width = w
+
+    # ── 틀 고정 & 자동 필터 ──
+    ws.freeze_panes = "A15"
+    last_row = data_start + len(report_df) - 1
+    if last_row >= data_start:
+        ws.auto_filter.ref = f"A14:N{last_row}"
+
+    # ── 시트2: 가맹점 목록 ──
+    detail_parts = []
+    if fallback_detail_df is not None and not fallback_detail_df.empty:
+        fb_copy = fallback_detail_df.copy()
+        fb_copy['상태'] = '임시매핑'
+        detail_parts.append(fb_copy)
+    if unmatched_detail_df is not None and not unmatched_detail_df.empty:
+        um_copy = unmatched_detail_df.copy()
+        um_copy['상태'] = '미매칭'
+        detail_parts.append(um_copy)
+
+    if detail_parts:
+        detail_df = pd.concat(detail_parts, ignore_index=True)
+
+        # 컬럼 정리 및 리네임
+        detail_rename = {
+            '왓섭_대분류_카테고리명': '왓섭_대분류',
+            '왓섭_중분류_카테고리명': '왓섭_중분류',
+            '왓섭_소분류_카테고리명': '왓섭_소분류',
+            '왓섭_세분류_카테고리명': '왓섭_세분류',
+            '왓섭_세세분류_카테고리명': '왓섭_세세분류',
+            '마케팅신업종대분류구분명': '마케팅신업종_대분류',
+            '마케팅신업종중분류구분명': '마케팅신업종_중분류',
+            '마케팅신업종세분류구분명': '마케팅신업종_세분류',
+            '마케팅신업종세세분류구분명': '마케팅신업종_세세분류',
+            '마케팅신업종세세분류구분코드': '마케팅신업종_세세코드',
+        }
+        detail_df = detail_df.rename(columns=detail_rename)
+        detail_df = detail_df.fillna('')
+
+        # > 구분자 통합 컬럼 생성
+        detail_df['왓섭_카테고리'] = detail_df.apply(lambda r: _join_cats(r, ws_cat_cols), axis=1)
+        detail_df['KB_마케팅신업종'] = detail_df.apply(lambda r: _join_cats(r, mkt_cat_cols), axis=1)
+
+        detail_cols = ['상태', '가맹점번호', '가맹점명',
+                       '왓섭_카테고리', 'KB_마케팅신업종',
+                       '왓섭_대분류', '왓섭_중분류', '왓섭_소분류',
+                       '왓섭_세분류', '왓섭_세세분류',
+                       '마케팅신업종_대분류', '마케팅신업종_중분류',
+                       '마케팅신업종_세분류', '마케팅신업종_세세분류',
+                       '마케팅신업종_세세코드']
+        detail_cols = [c for c in detail_cols if c in detail_df.columns]
+        detail_df = detail_df[detail_cols]
+        detail_df = detail_df.sort_values(
+            ['상태', '왓섭_대분류', '왓섭_중분류', '왓섭_소분류'],
+            ascending=True,
+        )
+
+        ws2 = wb.create_sheet(title="가맹점 목록")
+        num_detail_cols = len(detail_cols)
+
+        # 시트2 헤더
+        detail_friendly = {
+            '상태': '처리상태', '가맹점번호': '가맹점번호', '가맹점명': '가맹점명',
+            '왓섭_카테고리': '왓섭_카테고리', 'KB_마케팅신업종': 'KB_마케팅신업종',
+            '왓섭_대분류': '왓섭 대분류', '왓섭_중분류': '왓섭 중분류',
+            '왓섭_소분류': '왓섭 소분류', '왓섭_세분류': '왓섭 세분류',
+            '왓섭_세세분류': '왓섭 세세분류',
+            '마케팅신업종_대분류': '마케팅 대분류', '마케팅신업종_중분류': '마케팅 중분류',
+            '마케팅신업종_세분류': '마케팅 세분류', '마케팅신업종_세세분류': '마케팅 세세분류',
+            '마케팅신업종_세세코드': '마케팅 코드',
+        }
+        for ci, col_name in enumerate(detail_cols, 1):
+            c = ws2.cell(row=1, column=ci, value=detail_friendly.get(col_name, col_name))
+            c.font = HEADER_FONT
+            c.alignment = CENTER
+            c.border = THIN_BORDER
+            if col_name in ('상태', '가맹점번호', '가맹점명'):
+                c.fill = GROUP_ETC_FILL
+            elif col_name.startswith('왓섭'):
+                c.fill = GROUP_WATSUB_FILL
+            elif col_name.startswith('마케팅') or col_name == 'KB_마케팅신업종':
+                c.fill = GROUP_MKT_FILL
+            else:
+                c.fill = GROUP_ETC_FILL
+
+        # 시트2 데이터
+        for i, (_, row) in enumerate(detail_df.iterrows()):
+            r = 2 + i
+            status = row.get('상태', '')
+            row_fill = FILL_TEMP if status == '임시매핑' else FILL_UNMATCHED
+            for ci, col_name in enumerate(detail_cols, 1):
+                val = row.get(col_name, '')
+                c = ws2.cell(row=r, column=ci, value=val)
+                c.font = DATA_FONT
+                c.fill = row_fill
+                c.border = THIN_BORDER
+                c.alignment = LEFT_CENTER
+
+        # 시트2 컬럼 너비
+        detail_widths = {
+            '상태': 10, '가맹점번호': 16, '가맹점명': 24,
+            '왓섭_카테고리': 40, 'KB_마케팅신업종': 40,
+            '왓섭_대분류': 14, '왓섭_중분류': 16, '왓섭_소분류': 20,
+            '왓섭_세분류': 14, '왓섭_세세분류': 14,
+            '마케팅신업종_대분류': 12, '마케팅신업종_중분류': 16,
+            '마케팅신업종_세분류': 14, '마케팅신업종_세세분류': 16,
+            '마케팅신업종_세세코드': 12,
+        }
+        for ci, col_name in enumerate(detail_cols, 1):
+            ws2.column_dimensions[get_column_letter(ci)].width = detail_widths.get(col_name, 12)
+
+        # 시트2 틀 고정 & 자동 필터
+        ws2.freeze_panes = "A2"
+        detail_last = 1 + len(detail_df)
+        ws2.auto_filter.ref = f"A1:{get_column_letter(num_detail_cols)}{detail_last}"
+
+    wb.save(report_path)
+
+
+def _generate_mapping_request_report(fallback_results, still_unmatched_df=None):
+    """매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합).
+
+    하나의 엑셀 파일에 두 종류를 합쳐서 생성:
+    - 임시매핑: 개발자가 임시로 매핑한 건 → 정식 룰 반영 요청
+    - 미매칭:   매핑 자체가 안 된 건 → 매핑 작성 요청
+
+    '상태' 컬럼으로 구분: "임시매핑" / "미매칭"
+
+    Args:
+        fallback_results: 폴백 매핑 결과 리스트 (임시매핑 건)
+        still_unmatched_df: 폴백으로도 안 된 미매칭 DataFrame (없으면 None)
+    """
+    report_path = Path(__file__).resolve().parent.parent / 'reports' / '마케팅신업종_매핑_요청_리포트.xlsx'
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rename_map = {
+        '왓섭_대분류_카테고리명': '왓섭_대분류',
+        '왓섭_중분류_카테고리명': '왓섭_중분류',
+        '왓섭_소분류_카테고리명': '왓섭_소분류',
+        '왓섭_세분류_카테고리명': '왓섭_세분류',
+        '왓섭_세세분류_카테고리명': '왓섭_세세분류',
+    }
+    mkt_cols = ['마케팅신업종_대분류', '마케팅신업종_중분류',
+                '마케팅신업종_세분류', '마케팅신업종_세세분류', '마케팅신업종_세세코드']
+    cat_src = ['왓섭_대분류_카테고리명', '왓섭_중분류_카테고리명', '왓섭_소분류_카테고리명',
+               '왓섭_세분류_카테고리명', '왓섭_세세분류_카테고리명']
+    mkt_src = ['마케팅신업종대분류구분명', '마케팅신업종중분류구분명',
+               '마케팅신업종세분류구분명', '마케팅신업종세세분류구분명',
+               '마케팅신업종세세분류구분코드']
+
+    parts = []
+
+    # ── 1) 임시매핑 건 ──
+    if fallback_results:
+        df_fb = pd.DataFrame(fallback_results)
+        group_cols = [c for c in cat_src + mkt_src if c in df_fb.columns]
+        temp_df = (
+            df_fb.groupby(group_cols, dropna=False)
+            .agg(가맹점수=('가맹점번호', 'count'))
+            .reset_index()
+        )
+        temp_df = temp_df.rename(columns={**rename_map,
+            '마케팅신업종대분류구분명': '마케팅신업종_대분류',
+            '마케팅신업종중분류구분명': '마케팅신업종_중분류',
+            '마케팅신업종세분류구분명': '마케팅신업종_세분류',
+            '마케팅신업종세세분류구분명': '마케팅신업종_세세분류',
+            '마케팅신업종세세분류구분코드': '마케팅신업종_세세코드',
+        })
+        temp_df['상태'] = '임시매핑'
+        parts.append(temp_df)
+
+    # ── 2) 미매칭 건 ──
+    if still_unmatched_df is not None and not still_unmatched_df.empty:
+        # 폐업 가맹점 제외
+        active_df = still_unmatched_df
+        if '폐업여부' in still_unmatched_df.columns:
+            active_df = still_unmatched_df[still_unmatched_df['폐업여부'] != 1]
+            closed_cnt = len(still_unmatched_df) - len(active_df)
+            if closed_cnt > 0:
+                logger.info(f"  폐업 가맹점 제외: {closed_cnt:,}건 → 리포트 대상: {len(active_df):,}건")
+
+        if not active_df.empty:
+            available_cat = [c for c in cat_src if c in active_df.columns]
+            unmatch_df = (
+                active_df.groupby(available_cat, dropna=False)
+                .agg(가맹점수=('가맹점번호', 'count'))
+                .reset_index()
+            )
+            unmatch_df = unmatch_df.rename(columns=rename_map)
+            for col in mkt_cols:
+                unmatch_df[col] = ''
+            unmatch_df['상태'] = '미매칭'
+            parts.append(unmatch_df)
+
+    if not parts:
+        return
+
+    # ── 합치기 ──
+    final_cols = ['상태', '왓섭_대분류', '왓섭_중분류', '왓섭_소분류', '왓섭_세분류', '왓섭_세세분류',
+                  *mkt_cols, '가맹점수']
+    report_df = pd.concat(parts, ignore_index=True)
+    # 컬럼 순서 정리 (없는 컬럼은 무시)
+    report_df = report_df[[c for c in final_cols if c in report_df.columns]]
+    report_df = report_df.sort_values(['상태', '가맹점수'], ascending=[True, False])
+    report_df = report_df.fillna('')
+
+    # 가맹점 개별 목록 준비
+    fallback_detail_df = pd.DataFrame(fallback_results) if fallback_results else None
+    # 미매칭: 폐업 제외한 active_df 사용 (위에서 이미 필터링됨)
+    unmatched_detail_df = None
+    if still_unmatched_df is not None and not still_unmatched_df.empty:
+        _active = still_unmatched_df
+        if '폐업여부' in still_unmatched_df.columns:
+            _active = still_unmatched_df[still_unmatched_df['폐업여부'] != 1]
+        if not _active.empty:
+            unmatched_detail_df = _active
+
+    _write_formatted_report(report_df, report_path,
+                            fallback_detail_df=fallback_detail_df,
+                            unmatched_detail_df=unmatched_detail_df)
+    temp_cnt = sum(1 for p in parts if '임시매핑' in p['상태'].values)
+    unmatch_cnt = len(report_df[report_df['상태'] == '미매칭']) if '상태' in report_df.columns else 0
+    total_merchants = report_df['가맹점수'].sum()
+    logger.info(f"  매핑 요청 리포트 저장: {report_path}")
+    logger.info(f"    임시매핑 {len(report_df[report_df['상태'] == '임시매핑'])}건 + 미매칭 {unmatch_cnt}건 = 총 {len(report_df)}건 ({total_merchants:,} 가맹점)")
+
+
 def _apply_fallback_mappings(df_merchants, matched_pks):
     """룰 미매칭 가맹점에 폴백 매핑을 적용.
 
@@ -1109,6 +1538,8 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     # SQL 쿼리 작성
     # - 대상 테이블에서 직접 카테고리명 컬럼 조회 (온톨로지 JOIN 불필요)
     # - 기존 마케팅신업종 값도 함께 조회 (변경 내역 비교용)
+    # 폐업여부: 리포트에서 폐업 가맹점 제외용
+    closed_col = '폐업여부' if '폐업여부' in existing_cols else None
     query = f"""
         SELECT
             가맹점번호, {name_select}, 가맹점업종코드, 왓섭_카테고리코드,
@@ -1119,6 +1550,7 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
             마케팅신업종세분류구분명 as 기존_세분류,
             마케팅신업종세세분류구분명 as 기존_세세분류,
             마케팅신업종세세분류구분코드 as 기존_세세코드
+            {', 폐업여부' if closed_col else ''}
         FROM {target_table}
         WHERE 왓섭_대분류_카테고리명 IS NOT NULL
     """
@@ -1190,17 +1622,14 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
 
         if not still_unmatched_df.empty:
             logger.warning(f"  폴백 후에도 미매칭: {len(still_unmatched_df):,}건")
-            # 미매칭 리포트 Excel 저장 (사무직 전달용)
-            report_path = Path(__file__).resolve().parent.parent / 'reports' / '미매칭_가맹점_리포트.xlsx'
-            report_cols = ['가맹점번호', '가맹점명', '가맹점업종코드',
-                           '왓섭_대분류_카테고리명', '왓섭_중분류_카테고리명',
-                           '왓섭_소분류_카테고리명', '왓섭_세분류_카테고리명',
-                           '왓섭_세세분류_카테고리명']
-            available_cols = [c for c in report_cols if c in still_unmatched_df.columns]
-            still_unmatched_df[available_cols].to_excel(report_path, index=False)
-            logger.info(f"  미매칭 리포트 저장: {report_path}")
         else:
             logger.info("  폴백 처리 후 미매칭 0건 — 전체 매핑 완료!")
+
+        # ── 매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합) ──
+        _generate_mapping_request_report(
+            fallback_results,
+            still_unmatched_df if not still_unmatched_df.empty else None,
+        )
     else:
         logger.info("미매칭 0건 — 전체 매핑 완료!")
 
