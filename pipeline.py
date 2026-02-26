@@ -4,9 +4,9 @@ KB 왓섭 마트 데이터 파이프라인
 6단계 순차 실행:
   Step 0:   copy              → merchant_mart 원본 테이블을 merchant_store로 복사
   Step 0.5: category_validate → 카테고리코드 검증 (DB 수정 없음, 리포트만)
-  Step 1:   kb_new_marketing  → 마케팅신업종 카테고리 매핑 (공통정보)
+  Step 1:   kb_new_marketing  → 마케팅신업종 카테고리 매핑 (부가정보)
   Step 2:   max_byte          → 바이트 검증 / 한글 정규화 / 데이터 품질 정제
-             2-a: 공통정보 후처리
+             2-a: 부가정보 후처리
              2-b: 평가정보 후처리
   Step 3:   txt               → TXT/Excel 전달 파일 생성
   Step 4:   history           → 이력 테이블 적재 (dat → merchant_store 개별 테이블)
@@ -123,7 +123,7 @@ def step_copy(db: NcpDB, common_table: str, review_table: str | None,
     futures = {}
     with ThreadPoolExecutor(max_workers=2) as ex:
         if common:
-            futures[ex.submit(_copy_with_own_db, common_table, source_db, dest_db)] = "공통정보"
+            futures[ex.submit(_copy_with_own_db, common_table, source_db, dest_db)] = "부가정보"
         if review and review_table:
             futures[ex.submit(_copy_with_own_db, review_table, source_db, dest_db)] = "평가정보"
         for f in as_completed(futures):
@@ -133,7 +133,7 @@ def step_copy(db: NcpDB, common_table: str, review_table: str | None,
 
 
 # ============================================================
-# Step 1: 마케팅신업종 카테고리 매핑 (공통정보)
+# Step 1: 마케팅신업종 카테고리 매핑 (부가정보)
 # ============================================================
 _MAPPING_SHEET_CANDIDATES = ('카테고리매핑_취합본_수정', '카테고리매핑_취합본')
 
@@ -197,8 +197,8 @@ def step_postprocess_common(db: NcpDB, common_table: str,
                             comma_cols: set = None,
                             normalize_col: str = "왓섭_대표메뉴명",
                             pk: str = "가맹점번호") -> dict:
-    """공통정보 후처리"""
-    logger.info("Step 2-a: 공통정보 후처리")
+    """부가정보 후처리"""
+    logger.info("Step 2-a: 부가정보 후처리")
 
     from max_byte import Postprocessor
 
@@ -335,7 +335,7 @@ def step_export(db: NcpDB, baseymd: str,
                 output_dir: str = "./output/KB국민카드",
                 common: bool = True, review: bool = True,
                 export_split: bool = True, export_excel: bool = False) -> None:
-    """txt 모듈로 공통정보/평가정보 TXT 내보내기 (dest DB 테이블 대상)"""
+    """txt 모듈로 부가정보/평가정보 TXT 내보내기 (dest DB 테이블 대상)"""
     logger.info("Step 3: TXT/Excel 전달 파일 생성")
 
     # txt 모듈 동적 import (한글 파일명)
@@ -348,7 +348,7 @@ def step_export(db: NcpDB, baseymd: str,
     futures = {}
     with ThreadPoolExecutor(max_workers=2) as ex:
         if common and common_table:
-            logger.info(f"  공통정보 TXT 내보내기 (소스: {common_table})")
+            logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
             futures[ex.submit(
                 _export_with_own_db,
                 txt_mod.process_common_data,
@@ -357,7 +357,7 @@ def step_export(db: NcpDB, baseymd: str,
                 export_single=True,
                 export_split_txt_flag=export_split,
                 export_excel=export_excel,
-            )] = "공통정보"
+            )] = "부가정보"
 
         if review and review_table:
             logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
@@ -435,7 +435,7 @@ def run_pipeline(
         output_dir: TXT 출력 디렉토리
         chunk_size: 마케팅신업종 매핑 청크 크기
         num_workers: 마케팅신업종 매핑 워커 수
-        common: 공통정보 처리 여부
+        common: 부가정보 처리 여부
         review: 평가정보 처리 여부
     """
     if steps is None:
@@ -452,7 +452,7 @@ def run_pipeline(
     logger.info(f"  기준년월: {baseymd}")
     logger.info(f"  원본 DB: {source_db}")
     logger.info(f"  대상 DB: {dest_db}")
-    logger.info(f"  공통정보: {common_table}")
+    logger.info(f"  부가정보: {common_table}")
     logger.info(f"  평가정보: {review_table or '(없음)'}")
     logger.info(f"  실행 단계: {steps}")
     logger.info("=" * 70)
@@ -550,7 +550,7 @@ def main():
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용"
 
-    # 공통정보만
+    # 부가정보만
     python pipeline.py --baseymd 202601 \\
         --common-table "kb_왓섭_공통정보_2월전달용" --common-only \\
         --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
@@ -559,7 +559,7 @@ def main():
 
     parser.add_argument("--baseymd", required=True, help="기준년월 (예: 202601)")
     parser.add_argument("--common-table", required=True,
-                        help="공통정보 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)")
+                        help="부가정보 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)")
     parser.add_argument("--review-table", default=None,
                         help="평가정보 테이블명 (스키마 제외)")
     parser.add_argument("--steps", nargs="+", type=int, default=[0, 1, 2, 3, 4],
@@ -581,7 +581,7 @@ def main():
     parser.add_argument("--workers", type=int, default=8,
                         help="Step 1 워커 수 (기본: 8)")
     parser.add_argument("--common-only", action="store_true",
-                        help="공통정보만 처리")
+                        help="부가정보만 처리")
     parser.add_argument("--review-only", action="store_true",
                         help="평가정보만 처리")
 

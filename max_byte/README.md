@@ -11,7 +11,7 @@ from max_byte import Postprocessor
 with NcpDB() as db:
     pp = Postprocessor(db)
 
-    # 공통정보 후처리 (31개 컬럼 바이트 검증 + 정규화 + 품질 정제)
+    # 부가정보 후처리 (31개 컬럼 바이트 검증 + 정규화 + 품질 정제)
     pp.run(
         table="merchant_store.kb_왓섭_공통정보_2월전달용",
         byte_columns={"왓섭_가맹점명": "가맹점명_이슈", ...},
@@ -141,7 +141,7 @@ MySQL VARCHAR 바이트 제한 검증 및 절삭.
 
 | 메서드 | 설명 |
 |--------|------|
-| `run(table, byte_columns, ...)` | 공통정보 후처리 (2.0→2.1→2.2→2.3) |
+| `run(table, byte_columns, ...)` | 부가정보 후처리 (2.0→2.1→2.2→2.3) |
 | `run_review(table, review_col, ...)` | 평가정보 후처리 (바이트절삭→정규화→품질정제) |
 | `step_byte_validation(...)` | Step 2.1만 |
 | `step_korean_normalize(...)` | Step 2.2만 |
@@ -184,5 +184,5 @@ result = validator.validate("merchant_store.kb_왓섭_공통정보_2월전달용
 ## 성능
 
 315만건 기준:
-- 공통정보 후처리 (31컬럼): ~64s
+- 부가정보 후처리 (31컬럼): ~64s
 - 평가정보 후처리 (리뷰내용): ~126s

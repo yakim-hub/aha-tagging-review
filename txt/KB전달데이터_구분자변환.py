@@ -1,13 +1,13 @@
 """
 KB 국민카드 왓섭 가맹점풍성화 데이터 구분자 변환 스크립트
 
-DB에서 공통정보/평가정보 데이터를 로드하여 TXT, Excel 형식으로 내보내기
+DB에서 부가정보/평가정보 데이터를 로드하여 TXT, Excel 형식으로 내보내기
 - TXT: |==| 구분자 사용
 - 분할 저장: 450MB 또는 50만행 기준
 
 Usage:
     python KB전달데이터_구분자변환.py --baseymd 202511
-    python KB전달데이터_구분자변환.py --baseymd 202511 --common    # 공통정보만
+    python KB전달데이터_구분자변환.py --baseymd 202511 --common    # 부가정보만
     python KB전달데이터_구분자변환.py --baseymd 202511 --review    # 평가정보만
 """
 
@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 
 def _common_query(baseymd: str, table: str) -> str:
-    """공통정보 SELECT 쿼리 반환."""
+    """부가정보 SELECT 쿼리 반환."""
     return f"""
         SELECT
               '{baseymd}' as 기준년월
@@ -155,10 +155,10 @@ def _review_query(baseymd: str, table: str) -> str:
 
 def load_common_data(db: NcpDB, baseymd: str,
                      table: str = "merchant_mart.kb_왓섭_공통정보_2601_v3") -> pd.DataFrame:
-    """DB에서 공통정보 데이터 로드 (하위호환용)."""
-    logger.info(f"DB에서 공통정보 데이터를 로드합니다... (테이블: {table})")
+    """DB에서 부가정보 데이터 로드 (하위호환용)."""
+    logger.info(f"DB에서 부가정보 데이터를 로드합니다... (테이블: {table})")
     df = db.execute(_common_query(baseymd, table))
-    logger.info(f"총 {len(df):,}개의 공통정보 데이터를 로드했습니다.")
+    logger.info(f"총 {len(df):,}개의 부가정보 데이터를 로드했습니다.")
     return df
 
 
@@ -364,7 +364,7 @@ def process_common_data(db: NcpDB, baseymd: str, output_dir: str,
                         export_single: bool = True,
                         export_split_txt_flag: bool = False,
                         export_excel: bool = False):
-    """공통정보 데이터 처리 및 내보내기 (스트리밍)."""
+    """부가정보 데이터 처리 및 내보내기 (스트리밍)."""
     tbl = table or "merchant_mart.kb_왓섭_공통정보_2601_v3"
     query = _common_query(baseymd, tbl)
 
@@ -372,7 +372,7 @@ def process_common_data(db: NcpDB, baseymd: str, output_dir: str,
     base_name = f"DAA_M_TMDAAUH02_WASB_001_{baseymd}"
     base_path = os.path.join(output_dir, base_name)
 
-    return _stream_export(db, query, f"{base_path}.dat", base_path, "공통정보")
+    return _stream_export(db, query, f"{base_path}.dat", base_path, "부가정보")
 
 
 def process_review_data(db: NcpDB, baseymd: str, output_dir: str,
@@ -405,7 +405,7 @@ def main():
     parser.add_argument(
         '--common',
         action='store_true',
-        help='공통정보만 처리'
+        help='부가정보만 처리'
     )
     parser.add_argument(
         '--review',
@@ -452,10 +452,10 @@ def main():
         logger.info("DB 연결 성공")
 
         try:
-            # 공통정보 처리
+            # 부가정보 처리
             if process_common:
                 logger.info("=" * 60)
-                logger.info("공통정보 데이터 처리 시작")
+                logger.info("부가정보 데이터 처리 시작")
                 logger.info("=" * 60)
                 process_common_data(
                     db, args.baseymd, args.output_dir,

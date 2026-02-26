@@ -1,6 +1,6 @@
 # txt - KB 전달 데이터 구분자 변환
 
-DB에서 공통정보/평가정보 데이터를 로드하여 KB 국민카드 전달 포맷(`|==|` 구분자 TXT)으로 변환하는 모듈.
+DB에서 부가정보/평가정보 데이터를 로드하여 KB 국민카드 전달 포맷(`|==|` 구분자 TXT)으로 변환하는 모듈.
 
 ## 사용법
 
@@ -19,7 +19,7 @@ uv run python pipeline.py --baseymd 202601 --steps 3 \
 # 기본 (공통 + 평가 모두 처리)
 uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601
 
-# 공통정보만
+# 부가정보만
 uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --common
 
 # 평가정보만
@@ -36,7 +36,7 @@ uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --output
 | 옵션 | 설명 | 기본값 |
 |------|------|--------|
 | `--baseymd` | 기준년월 (필수, 예: 202601) | - |
-| `--common` | 공통정보만 처리 | 둘 다 처리 |
+| `--common` | 부가정보만 처리 | 둘 다 처리 |
 | `--review` | 평가정보만 처리 | 둘 다 처리 |
 | `--output-dir` | 출력 디렉토리 | `./output/KB국민카드` |
 | `--no-single-txt` | 단일 .dat 파일 생성 안 함 | 생성 |
@@ -50,7 +50,7 @@ uv run python txt/KB전달데이터_구분자변환.py --baseymd 202601 --output
 | 파일코드 | 데이터 | 주기 |
 |----------|--------|------|
 | `DAA_M_TMDAAUH01_WASB_001_YYYYMM` | 왓섭 평가정보 | 분기 |
-| `DAA_M_TMDAAUH02_WASB_001_YYYYMM` | 왓섭 공통정보 | 월별 |
+| `DAA_M_TMDAAUH02_WASB_001_YYYYMM` | 왓섭 부가정보 | 월별 |
 
 ### 생성 파일
 
@@ -92,7 +92,7 @@ return reduce(lambda a, b: a + '|==|' + b, cols)
 
 ## 소스 데이터
 
-### 공통정보 — 81컬럼
+### 부가정보 — 81컬럼
 
 | # | 주요 컬럼 | 비고 |
 |---|-----------|------|

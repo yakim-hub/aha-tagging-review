@@ -1,6 +1,6 @@
 # mart_v2 - KB 왓섭 마트 데이터 파이프라인
 
-KB국민카드에 월별 전달하는 왓섭 가맹점풍성화 마트 데이터(공통정보/평가정보)를 생성하는 파이프라인.
+KB국민카드에 월별 전달하는 왓섭 가맹점풍성화 마트 데이터(부가정보/평가정보)를 생성하는 파이프라인.
 
 ## 파이프라인 구조
 
@@ -26,7 +26,7 @@ merchant_mart (원본 DB, 읽기 전용)
                          |
                          v
 +---------------------------------------------------+
-|  Step 1: 마케팅신업종 카테고리 매핑 (공통정보)          |
+|  Step 1: 마케팅신업종 카테고리 매핑 (부가정보)          |
 |  - 원본 매핑 엑셀 자동 감지 -> rule_converter 변환    |
 |  - KB업종 -> 왓섭 카테고리 매핑 (멀티프로세싱 8워커)    |
 |  - 미매칭 가맹점 -> 폴백 매핑 (fallback_mappings.csv) |
@@ -36,8 +36,8 @@ merchant_mart (원본 DB, 읽기 전용)
                          |
                          v
 +---------------------------------------------------+
-|  Step 2: 후처리 (병렬: 공통/평가 각각 별도 DB 연결)     |
-|  2-a: 공통정보                                       |
+|  Step 2: 후처리 (병렬: 부가/평가 각각 별도 DB 연결)     |
+|  2-a: 부가정보                                       |
 |    2.0 폐업 가맹점 상세정보 NULL 처리                  |
 |    2.1 31개 컬럼 바이트 검증 & 절삭                    |
 |    2.2 NFD->NFC 한글 정규화 + 독립자모 NULL            |
@@ -66,7 +66,7 @@ merchant_mart (원본 DB, 읽기 전용)
        v
   output/KB국민카드/
     DAA_M_TMDAAUH01_WASB_001_YYYYMM.dat  (평가정보)
-    DAA_M_TMDAAUH02_WASB_001_YYYYMM.dat  (공통정보)
+    DAA_M_TMDAAUH02_WASB_001_YYYYMM.dat  (부가정보)
     *_part{N}.txt                         (450MB 분할)
 ```
 
@@ -169,7 +169,7 @@ uv run python pipeline.py --baseymd 202601 --steps 2 3 \
     --common-table "kb_왓섭_공통정보_2월전달용" \
     --review-table "kb_왓섭_평가정보_2월전달용"
 
-# 공통정보만
+# 부가정보만
 uv run python pipeline.py --baseymd 202601 \
     --common-table "kb_왓섭_공통정보_2월전달용" --common-only \
     --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224.xlsx"
@@ -203,7 +203,7 @@ python -m rule_converter "../input/[왓섭] KB 마케팅신업종 - 왓섭 카�
 | 옵션 | 설명 | 기본값 |
 |------|------|--------|
 | `--baseymd` | 기준년월 (YYYYMM) | 필수 |
-| `--common-table` | 공통정보 테이블명 (스키마 제외) | 필수 |
+| `--common-table` | 부가정보 테이블명 (스키마 제외) | 필수 |
 | `--review-table` | 평가정보 테이블명 (스키마 제외) | None |
 | `--steps` | 실행 단계 리스트 | 0 1 2 3 4 |
 | `--rule-file` | 매핑 룰 파일 경로 (Step 1 필요) | None |
@@ -214,7 +214,7 @@ python -m rule_converter "../input/[왓섭] KB 마케팅신업종 - 왓섭 카�
 | `--output-dir` | TXT 출력 디렉토리 | ./output/KB국민카드 |
 | `--chunk-size` | Step 1 DB 조회 청크 크기 | 10000 |
 | `--workers` | Step 1 멀티프로세싱 워커 수 | 8 |
-| `--common-only` | 공통정보만 처리 | false |
+| `--common-only` | 부가정보만 처리 | false |
 | `--review-only` | 평가정보만 처리 | false |
 
 ### CLI 옵션 (load_history.py)
@@ -294,11 +294,11 @@ OLD_CODE_001,NEW_CODE_001
 | 파일코드 | 데이터 | 주기 |
 |----------|--------|------|
 | `DAA_M_TMDAAUH01_WASB_001` | 왓섭 평가정보 | 분기 |
-| `DAA_M_TMDAAUH02_WASB_001` | 왓섭 공통정보 | 월별 |
+| `DAA_M_TMDAAUH02_WASB_001` | 왓섭 부가정보 | 월별 |
 
 ## 바이트 제한
 
-### 공통정보 (31개 컬럼)
+### 부가정보 (31개 컬럼)
 
 | 바이트 제한 | 대상 컬럼 |
 |-------------|-----------|
@@ -320,12 +320,12 @@ OLD_CODE_001,NEW_CODE_001
 
 | 단계 | 소요 시간 | 비고 |
 |------|-----------|------|
-| Step 0 테이블 복사 | ~137s | 공통+평가 병렬 (서버 내부 복사) |
+| Step 0 테이블 복사 | ~137s | 부가+평가 병렬 (서버 내부 복사) |
 | Step 0.5 카테고리 검증 | ~5s | 검증 + 자동 수정 |
 | Step 1 마케팅신업종 매핑 | ~210s | 8워커 멀티프로세싱 |
-| Step 2-a 공통정보 후처리 | ~64s | 2-a/2-b 병렬 실행 |
+| Step 2-a 부가정보 후처리 | ~64s | 2-a/2-b 병렬 실행 |
 | Step 2-b 평가정보 후처리 | ~126s | |
-| Step 3 TXT 내보내기 | ~378s | 공통+평가 병렬 |
+| Step 3 TXT 내보내기 | ~378s | 부가+평가 병렬 |
 | Step 4 이력 적재 | ~60s | 부가+평가 병렬 |
 | **전체 파이프라인** | **~16분** | |
 
@@ -336,7 +336,7 @@ OLD_CODE_001,NEW_CODE_001
 3. **스트리밍 TXT 내보내기**: `pd.read_sql(chunksize=200_000)` -- 메모리 3GB -> ~200MB로 절감
 4. **CREATE TABLE AS SELECT**: 인덱스 없이 복사하여 Step 0 속도 최적화
 5. **통합 UPDATE 최적화**: DataCleaner에서 4개 UPDATE -> 1개 통합 UPDATE로 테이블 스캔 횟수 절감
-6. **병렬 실행 (ThreadPoolExecutor)**: Step 0/2/3/4에서 공통정보/평가정보를 각각 별도 NcpDB 연결로 병렬 처리
+6. **병렬 실행 (ThreadPoolExecutor)**: Step 0/2/3/4에서 부가정보/평가정보를 각각 별도 NcpDB 연결로 병렬 처리
 7. **INSERT 단일 커넥션**: Step 1 DB 업데이트 시 batch_size=50,000 + 단일 커넥션 (454회 트랜잭션 -> 1회)
 8. **폴백 매핑 외부화**: 룰 미매칭 가맹점에 `input/fallback_mappings.csv` 기반 폴백 적용 (코드 수정 없이 매핑 추가 가능)
 9. **카테고리 자동 수정**: Step 0.5에서 마스터 CSV 기준 불일치 자동 수정 + 이전 매핑 CSV 기반 폐지 코드 이전
@@ -344,7 +344,7 @@ OLD_CODE_001,NEW_CODE_001
 ## 주의사항
 
 1. **독립자모 NULL 처리는 리뷰에 적용 금지**: `KoreanNormalizer`의 독립자모(ㄱ-ㅎ, ㅏ-ㅣ) NULL 처리는 짧은 필드 전용. 리뷰에 적용하면 `ㅋㅋ`, `ㅎㅎ`, `ㅠㅠ` 포함 리뷰가 통째로 NULL 처리되어 데이터 43% 소실. 평가정보 후처리(`run_review`)에서는 `null_jamo=False`로 호출.
-2. **TXT 파일코드 매핑**: `TMDAAUH01` = 평가정보(분기), `TMDAAUH02` = 공통정보(월별). 혼동 주의.
+2. **TXT 파일코드 매핑**: `TMDAAUH01` = 평가정보(분기), `TMDAAUH02` = 부가정보(월별). 혼동 주의.
 3. **`python` 명령 없음**: macOS에서는 `python3` 또는 `uv run python` 사용.
 4. **한글 파일명 import**: `importlib.util` + `sys.modules` 등록 필수.
 5. **DB 스키마**: `merchant_mart`(원본 읽기전용), `merchant_store`(쓰기용). 원본 직접 수정 금지.
