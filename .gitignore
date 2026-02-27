@@ -1,4 +1,4 @@
-# Python-generated files
+# Python
 __pycache__/
 *.py[oc]
 build/
@@ -7,17 +7,30 @@ wheels/
 *.egg-info
 
 # Virtual environments
-.venv
+.venv/
 
 # Environment variables (secrets)
 .env
 
 # OS files
 .DS_Store
+Thumbs.db
 
-# Output files (large, generated)
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Output files (generated)
 output/
 reports/
 
+# History data (large TXT files)
+db_history/
+
 # Serena
 .serena/
+
+# uv lock (optional: remove this line if you want to track lockfile)
+# uv.lock
