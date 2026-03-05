@@ -48,8 +48,9 @@
 # 각 조건 내부는 OR로 동작합니다:
 #   - 포함 업종코드: 코드1 OR 코드2 OR 코드3 (하나라도 일치하면 통과)
 #   - 제외 업종코드: 코드1 OR 코드2 OR 코드3 (하나라도 일치하면 탈락)
-#   - 포함 키워드: 키워드1 OR 키워드2 (하나라도 포함되면 통과)
-#   - 제외 키워드: 키워드1 OR 키워드2 (하나라도 포함되면 탈락)
+#   - 포함 키워드: 패턴1 OR 패턴2 (SQL LIKE 문법, 하나라도 매칭되면 통과)
+#   - 제외 키워드: 패턴1 OR 패턴2 (SQL LIKE 문법, 하나라도 매칭되면 탈락)
+#   ※ 키워드에 %/_가 없으면 자동으로 %키워드% 처리 (하위호환)
 #
 # ============================================================
 # 📁 보조 함수
@@ -75,6 +76,7 @@
 # 라이브러리 import
 # ============================================================
 # time: 실행 시간 측정용
+import re
 import time
 # logging: 로그 출력용 (진행 상황 표시)
 import logging
@@ -83,7 +85,7 @@ import logging
 import multiprocessing
 from multiprocessing import cpu_count
 # defaultdict: 기본값이 있는 딕셔너리 (카테고리별 룰 그룹핑용)
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 # pandas: 엑셀/데이터프레임 처리용
 import pandas as pd
@@ -158,6 +160,64 @@ def normalize_key_part(part):
 
 
 # ============================================================
+# 함수 2-1: _compile_like_pattern (SQL LIKE → 정규식 변환)
+# ============================================================
+def _compile_like_pattern(like_expr: str) -> re.Pattern:
+    """SQL LIKE 패턴을 컴파일된 정규식으로 변환.
+
+    지원 와일드카드:
+      %  → 0개 이상 임의 문자 (SQL LIKE의 %)
+      _  → 정확히 1개 임의 문자 (SQL LIKE의 _)
+
+    하위호환: % 와 _ 가 모두 없는 기존 키워드는 자동으로 %키워드% 처리.
+    예) '수학학원' → '%수학학원%' → '.*수학학원.*' (기존 substring 동작과 동일)
+    """
+    like_expr = like_expr.strip()
+    # 하위호환: 와일드카드 없으면 %키워드%로 자동 감싸기
+    if '%' not in like_expr and '_' not in like_expr:
+        like_expr = f'%{like_expr}%'
+
+    # SQL LIKE → regex 변환
+    parts = []
+    for ch in like_expr:
+        if ch == '%':
+            parts.append('.*')
+        elif ch == '_':
+            parts.append('.')
+        else:
+            parts.append(re.escape(ch))
+
+    return re.compile('^' + ''.join(parts) + '$', re.DOTALL)
+
+
+def _like_pattern_display(pattern: re.Pattern) -> str:
+    """컴파일된 LIKE 패턴을 사람이 읽을 수 있는 원본 형태로 복원."""
+    # ^.*수학학원.*$ → %수학학원%
+    s = pattern.pattern
+    if s.startswith('^'):
+        s = s[1:]
+    if s.endswith('$'):
+        s = s[:-1]
+    # .* → %, . → _ (역변환)
+    result = []
+    i = 0
+    while i < len(s):
+        if s[i:i+2] == '.*':
+            result.append('%')
+            i += 2
+        elif s[i] == '.' and (i + 1 >= len(s) or s[i+1] != '*'):
+            result.append('_')
+            i += 1
+        elif s[i] == '\\' and i + 1 < len(s):
+            result.append(s[i+1])
+            i += 2
+        else:
+            result.append(s[i])
+            i += 1
+    return ''.join(result)
+
+
+# ============================================================
 # 함수 3: preprocess_rules (룰 전처리)
 # ============================================================
 def preprocess_rules(rules_list):
@@ -228,33 +288,43 @@ def preprocess_rules(rules_list):
             )
 
         # --------------------------------------------------------
-        # 4단계: 포함 키워드 파싱
+        # 4단계: 포함 키워드 파싱 (SQL LIKE 패턴 지원)
         # --------------------------------------------------------
-        # 엑셀에서 "하나로마트\n롯데슈퍼" 형태로 들어옴 → ('하나로마트', '롯데슈퍼') tuple로 변환
-        # tuple을 쓰는 이유: immutable(불변)이라 멀티프로세싱에서 안전
+        # 엑셀에서 "하나로마트\n%수학%학원%" 형태로 들어옴
+        # → _compile_like_pattern()으로 정규식 변환 후 tuple로 저장
+        # %없는 기존 키워드는 자동으로 %키워드%로 처리 (하위호환)
         include_kw_raw = rule.get('포함 키워드')
         if pd.isna(include_kw_raw) or include_kw_raw == '':
             include_keywords = None
         elif isinstance(include_kw_raw, str):
-            # 문자열이면 공백/줄바꿈으로 분리
-            include_keywords = tuple(include_kw_raw.split())
+            include_keywords = tuple(
+                _compile_like_pattern(kw)
+                for kw in include_kw_raw.split() if kw
+            )
         elif isinstance(include_kw_raw, list):
-            # 이미 리스트면 tuple로 변환
-            include_keywords = tuple(include_kw_raw)
+            include_keywords = tuple(
+                _compile_like_pattern(str(kw))
+                for kw in include_kw_raw if kw
+            )
         else:
             include_keywords = None
 
         # --------------------------------------------------------
-        # 5단계: 제외 키워드 파싱
+        # 5단계: 제외 키워드 파싱 (SQL LIKE 패턴 지원)
         # --------------------------------------------------------
-        # 포함 키워드와 동일한 방식
         exclude_kw_raw = rule.get('제외 키워드')
         if pd.isna(exclude_kw_raw) or exclude_kw_raw == '':
             exclude_keywords = None
         elif isinstance(exclude_kw_raw, str):
-            exclude_keywords = tuple(exclude_kw_raw.split())
+            exclude_keywords = tuple(
+                _compile_like_pattern(kw)
+                for kw in exclude_kw_raw.split() if kw
+            )
         elif isinstance(exclude_kw_raw, list):
-            exclude_keywords = tuple(exclude_kw_raw)
+            exclude_keywords = tuple(
+                _compile_like_pattern(str(kw))
+                for kw in exclude_kw_raw if kw
+            )
         else:
             exclude_keywords = None
 
@@ -268,8 +338,8 @@ def preprocess_rules(rules_list):
             '_category_key': category_key,        # 카테고리 키 (튜플)
             '_include_codes': include_codes,      # 포함 업종코드 (set)
             '_exclude_codes': exclude_codes,      # 제외 업종코드 (set)
-            '_include_keywords': include_keywords, # 포함 키워드 (tuple)
-            '_exclude_keywords': exclude_keywords, # 제외 키워드 (tuple)
+            '_include_keywords': include_keywords, # 포함 키워드 (tuple[re.Pattern])
+            '_exclude_keywords': exclude_keywords, # 제외 키워드 (tuple[re.Pattern])
         })
 
     return processed_rules
@@ -434,8 +504,8 @@ def is_rule_match_fast(merchant_code, merchant_name, rule):
     매칭 로직:
     1. 포함 업종코드: 가맹점 업종코드가 포함 목록에 있어야 함
     2. 제외 업종코드: 가맹점 업종코드가 제외 목록에 없어야 함
-    3. 포함 키워드: 가맹점명에 포함 키워드 중 하나 이상 포함되어야 함
-    4. 제외 키워드: 가맹점명에 제외 키워드가 하나도 없어야 함
+    3. 포함 키워드: 가맹점명이 포함 키워드 패턴 중 하나 이상에 매칭되어야 함 (SQL LIKE)
+    4. 제외 키워드: 가맹점명이 제외 키워드 패턴 중 어느 것에도 매칭되지 않아야 함 (SQL LIKE)
 
     Args:
         merchant_code: 가맹점 업종코드 (예: '4108')
@@ -467,22 +537,22 @@ def is_rule_match_fast(merchant_code, merchant_name, rule):
             return False
 
     # --------------------------------------------------------
-    # 조건 3: 포함 키워드 검사
+    # 조건 3: 포함 키워드 검사 (SQL LIKE 패턴)
     # --------------------------------------------------------
     include_keywords = rule['_include_keywords']
     if include_keywords is not None:
         # any(): 하나라도 True면 True 반환
-        # 가맹점명에 포함 키워드 중 하나라도 있어야 통과
-        if not any(kw in merchant_name for kw in include_keywords):
+        # 가맹점명이 포함 키워드 패턴 중 하나라도 매칭되어야 통과
+        if not any(kw.search(merchant_name) for kw in include_keywords):
             return False
 
     # --------------------------------------------------------
-    # 조건 4: 제외 키워드 검사
+    # 조건 4: 제외 키워드 검사 (SQL LIKE 패턴)
     # --------------------------------------------------------
     exclude_keywords = rule['_exclude_keywords']
     if exclude_keywords is not None:
-        # 가맹점명에 제외 키워드 중 하나라도 있으면 탈락
-        if any(kw in merchant_name for kw in exclude_keywords):
+        # 가맹점명이 제외 키워드 패턴 중 하나라도 매칭되면 탈락
+        if any(kw.search(merchant_name) for kw in exclude_keywords):
             return False
 
     # 모든 조건 통과 → 매칭 성공
@@ -613,7 +683,7 @@ def apply_rules_optimized(chunk_data):
 # 외부 CSV 파일에서 로드 (input/fallback_mappings.csv)
 # CSV 컬럼: 왓섭_대분류, 왓섭_중분류, 왓섭_소분류,
 #           마케팅신업종대분류, 마케팅신업종중분류, 마케팅신업종세분류, 마케팅신업종세세분류, 마케팅신업종세세코드
-_FALLBACK_CSV = Path(__file__).resolve().parent.parent / 'input' / 'fallback_mappings.csv'
+_FALLBACK_CSV = Path(__file__).resolve().parent.parent.parent / 'input' / 'fallback_mappings.csv'
 
 
 def _load_fallback_mappings():
@@ -643,17 +713,19 @@ def _load_fallback_mappings():
 
 
 def _write_formatted_report(report_df, report_path,
-                            fallback_detail_df=None, unmatched_detail_df=None):
+                            fallback_detail_df=None, unmatched_detail_df=None,
+                            diagnostics=None):
     """매핑 요청 리포트를 서식 적용하여 엑셀로 저장.
 
     타이틀, 요약, 조치 안내, 그룹 헤더, 색상 구분 등을 포함하여
     사무직 담당자가 바로 이해하고 조치할 수 있는 형태로 생성.
 
     Args:
-        report_df: 카테고리별 요약 DataFrame (시트1)
+        report_df: 카테고리별 요약 DataFrame (시트1, 진단 컬럼 포함)
         report_path: 저장 경로
         fallback_detail_df: 임시매핑 가맹점 개별 목록 DataFrame (시트2)
         unmatched_detail_df: 미매칭 가맹점 개별 목록 DataFrame (시트2)
+        diagnostics: 카테고리별 진단 결과 리스트 (시트3 생성용)
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -676,6 +748,7 @@ def _write_formatted_report(report_df, report_path,
     GROUP_WATSUB_FILL = PatternFill(start_color="D6E4F0", end_color="D6E4F0", fill_type="solid")
     GROUP_MKT_FILL = PatternFill(start_color="FBE5D6", end_color="FBE5D6", fill_type="solid")
     GROUP_ETC_FILL = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+    GROUP_DIAG_FILL = PatternFill(start_color="E8D5F5", end_color="E8D5F5", fill_type="solid")
     GROUP_FONT = Font(name="맑은 고딕", size=10, bold=True)
     HEADER_FONT = Font(name="맑은 고딕", size=10, bold=True)
     DATA_FONT = Font(name="맑은 고딕", size=10)
@@ -684,6 +757,7 @@ def _write_formatted_report(report_df, report_path,
     CENTER = Alignment(horizontal="center", vertical="center")
     LEFT_CENTER = Alignment(horizontal="left", vertical="center")
     RIGHT_CENTER = Alignment(horizontal="right", vertical="center")
+    WRAP_LEFT = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
     # ── 통계 계산 ──
     temp_mask = report_df['상태'] == '임시매핑'
@@ -712,7 +786,7 @@ def _write_formatted_report(report_df, report_path,
     wb = Workbook()
     ws = wb.active
     ws.title = "매핑 요청 현황"
-    num_cols = 14  # A ~ N
+    num_cols = 17  # A ~ Q (진단 3컬럼 추가)
 
     def merge_row(row, text, font=INFO_FONT, fill=None, alignment=LEFT_CENTER, height=None):
         """한 행 전체를 병합하고 텍스트/스타일 적용."""
@@ -781,6 +855,12 @@ def _write_formatted_report(report_df, report_path,
     # N: 영향도
     c = ws.cell(row=13, column=14, value="영향도")
     c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_ETC_FILL, CENTER, THIN_BORDER
+    # O-Q: 진단 정보
+    ws.merge_cells("O13:Q13")
+    c = ws.cell(row=13, column=15, value="진단 정보 (원인 분석)")
+    c.font, c.fill, c.alignment, c.border = GROUP_FONT, GROUP_DIAG_FILL, CENTER, THIN_BORDER
+    for col in range(16, 18):
+        ws.cell(row=13, column=col).border = THIN_BORDER
     ws.row_dimensions[13].height = 22
 
     # ── Row 14: 컬럼 헤더 ──
@@ -795,6 +875,9 @@ def _write_formatted_report(report_df, report_path,
         ("세분류", GROUP_MKT_FILL), ("세세분류", GROUP_MKT_FILL),
         ("코드", GROUP_MKT_FILL),
         ("가맹점수", GROUP_ETC_FILL),
+        ("미매칭 원인", GROUP_DIAG_FILL),
+        ("해결 가이드", GROUP_DIAG_FILL),
+        ("비고(합의사항)", GROUP_DIAG_FILL),
     ]
     for col_idx, (name, fill) in enumerate(friendly_headers, 1):
         c = ws.cell(row=14, column=col_idx, value=name)
@@ -810,7 +893,8 @@ def _write_formatted_report(report_df, report_path,
                   '왓섭_세분류', '왓섭_세세분류',
                   '마케팅신업종_대분류', '마케팅신업종_중분류',
                   '마케팅신업종_세분류', '마케팅신업종_세세분류',
-                  '마케팅신업종_세세코드', '가맹점수']
+                  '마케팅신업종_세세코드', '가맹점수',
+                  '미매칭_원인', '해결_가이드', '비고_합의사항']
     data_start = 15
     for i, (_, row) in enumerate(report_df.iterrows()):
         r = data_start + i
@@ -822,10 +906,13 @@ def _write_formatted_report(report_df, report_path,
             c.font = DATA_FONT
             c.fill = row_fill
             c.border = THIN_BORDER
-            c.alignment = LEFT_CENTER
-            if col == '가맹점수':
+            if col in ('해결_가이드', '비고_합의사항'):
+                c.alignment = WRAP_LEFT
+            elif col == '가맹점수':
                 c.number_format = '#,##0'
                 c.alignment = RIGHT_CENTER
+            else:
+                c.alignment = LEFT_CENTER
 
     # ── 상태 전환 구분선 (미매칭 → 임시매핑 경계) ──
     if temp_count > 0 and unmatch_count > 0:
@@ -843,7 +930,8 @@ def _write_formatted_report(report_df, report_path,
                     ws.cell(row=r, column=col_idx).border = sep_border
 
     # ── 컬럼 너비 ──
-    col_widths = [12, 40, 40, 14, 18, 22, 14, 14, 12, 18, 14, 16, 10, 12]
+    col_widths = [12, 40, 40, 14, 18, 22, 14, 14, 12, 18, 14, 16, 10, 12,
+                  18, 50, 40]  # O: 미매칭 원인, P: 해결 가이드, Q: 비고
     for idx, w in enumerate(col_widths):
         ws.column_dimensions[get_column_letter(idx + 1)].width = w
 
@@ -851,7 +939,7 @@ def _write_formatted_report(report_df, report_path,
     ws.freeze_panes = "A15"
     last_row = data_start + len(report_df) - 1
     if last_row >= data_start:
-        ws.auto_filter.ref = f"A14:N{last_row}"
+        ws.auto_filter.ref = f"A14:Q{last_row}"
 
     # ── 시트2: 가맹점 목록 ──
     detail_parts = []
@@ -960,11 +1048,446 @@ def _write_formatted_report(report_df, report_path,
         detail_last = 1 + len(detail_df)
         ws2.auto_filter.ref = f"A1:{get_column_letter(num_detail_cols)}{detail_last}"
 
+    # ── 시트3: 룰 진단 상세 (카테고리당 1행 통합) ──
+    if diagnostics:
+        diag_detail_rows = []
+        for d in diagnostics:
+            ck = d['category_key']
+            ws_cat = '>'.join(str(v) for v in ck if v)
+
+            # 업종코드 분포 문자열
+            code_dist = d.get('code_distribution', [])
+            code_dist_str = ' / '.join(
+                f"{code}({cnt:,}건)" for code, cnt in code_dist
+            ) if code_dist else ''
+
+            # 실패 원인 요약 (패턴 조합)
+            fc = d.get('failure_counts', {})
+            cause_parts = []
+            for pattern, cnt in sorted(fc.items(), key=lambda x: -x[1]):
+                cause_parts.append(f"{_PATTERN_KO.get(pattern, pattern)}({cnt}개 룰)")
+            cause_summary = (', '.join(cause_parts) if cause_parts
+                             else _PATTERN_KO.get(d.get('diagnosis_pattern', ''), ''))
+
+            # 관련 룰ID (공통 룰 제외, 숫자 순 정렬)
+            _common_ids = d.get('common_rule_ids', set())
+            rule_ids = sorted(
+                set(str(fr['룰ID']) for fr in d.get('failed_rules', [])
+                    if fr.get('룰ID') and str(fr['룰ID']) not in _common_ids),
+                key=lambda x: int(x) if x.isdigit() else float('inf'),
+            )
+
+            diag_detail_rows.append({
+                '처리상태': d['status'],
+                '왓섭_카테고리': ws_cat,
+                '가맹점수': d.get('merchant_count', 0),
+                '업종코드 분포': code_dist_str,
+                '실패 원인 요약': cause_summary,
+                '조치 방법': d.get('action_summary', ''),
+                '관련 룰ID': ', '.join(rule_ids),
+                '비고': d.get('bigo_notes', ''),
+            })
+
+        if diag_detail_rows:
+            ws3 = wb.create_sheet(title="룰 진단 상세")
+            diag_cols = ['처리상태', '왓섭_카테고리', '가맹점수', '업종코드 분포',
+                         '실패 원인 요약', '조치 방법', '관련 룰ID', '비고']
+            diag_widths = [10, 40, 12, 40, 30, 55, 18, 40]
+
+            # 헤더
+            for ci, col_name in enumerate(diag_cols, 1):
+                c = ws3.cell(row=1, column=ci, value=col_name)
+                c.font = HEADER_FONT
+                c.alignment = CENTER
+                c.border = THIN_BORDER
+                if col_name in ('처리상태', '가맹점수'):
+                    c.fill = GROUP_ETC_FILL
+                elif col_name.startswith('왓섭'):
+                    c.fill = GROUP_WATSUB_FILL
+                elif col_name == '관련 룰ID':
+                    c.fill = GROUP_MKT_FILL
+                else:
+                    c.fill = GROUP_DIAG_FILL
+
+            # 데이터
+            for i, drow in enumerate(diag_detail_rows):
+                r = 2 + i
+                status = drow.get('처리상태', '')
+                row_fill = FILL_TEMP if status == '임시매핑' else FILL_UNMATCHED
+                for ci, col_name in enumerate(diag_cols, 1):
+                    val = drow.get(col_name, '')
+                    c = ws3.cell(row=r, column=ci, value=val)
+                    c.font = DATA_FONT
+                    c.fill = row_fill
+                    c.border = THIN_BORDER
+                    if col_name in ('조치 방법', '비고', '업종코드 분포', '실패 원인 요약'):
+                        c.alignment = WRAP_LEFT
+                    elif col_name == '가맹점수':
+                        c.number_format = '#,##0'
+                        c.alignment = RIGHT_CENTER
+                    else:
+                        c.alignment = LEFT_CENTER
+
+            # 너비
+            for ci, w in enumerate(diag_widths, 1):
+                ws3.column_dimensions[get_column_letter(ci)].width = w
+
+            # 틀 고정 & 자동 필터
+            ws3.freeze_panes = "A2"
+            diag_last = 1 + len(diag_detail_rows)
+            ws3.auto_filter.ref = f"A1:{get_column_letter(len(diag_cols))}{diag_last}"
+
+    # ── 시트4: 매핑 로직 안내 ──
+    ws_guide = wb.create_sheet(title="매핑 로직 안내")
+
+    GUIDE_TITLE_FONT = Font(name='맑은 고딕', size=14, bold=True)
+    GUIDE_SECTION_FONT = Font(name='맑은 고딕', size=11, bold=True, color='FFFFFF')
+    GUIDE_BODY_FONT = Font(name='맑은 고딕', size=10)
+    GUIDE_BODY_BOLD = Font(name='맑은 고딕', size=10, bold=True)
+    GUIDE_SECTION_FILL = PatternFill('solid', fgColor='4472C4')
+    GUIDE_SUBSEC_FILL = PatternFill('solid', fgColor='D6E4F0')
+    GUIDE_EXAMPLE_FILL = PatternFill('solid', fgColor='FFF2CC')
+    GUIDE_WRAP = Alignment(horizontal='left', vertical='top', wrap_text=True)
+    GUIDE_SUBSEC_FONT = Font(name='맑은 고딕', size=10, bold=True)
+
+    ws_guide.column_dimensions['A'].width = 4
+    ws_guide.column_dimensions['B'].width = 22
+    ws_guide.column_dimensions['C'].width = 70
+    ws_guide.column_dimensions['D'].width = 50
+
+    r = 1
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='마케팅신업종 매핑 로직 안내서')
+    c.font = GUIDE_TITLE_FONT
+    c.alignment = Alignment(horizontal='left', vertical='center')
+
+    r = 3
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='1. 매핑 개요')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    overview_items = [
+        ('목적', '왓섭 5단계 카테고리(대>중>소>세>세세) → KB 마케팅신업종 4단계 분류로 자동 매핑'),
+        ('매핑 방식', '엑셀 매핑 문서의 룰(조건)을 기반으로 자동 분류합니다.\n'
+                    '하나의 왓섭 카테고리에 여러 룰이 있을 수 있으며,\n'
+                    '가맹점의 업종코드와 가맹점명을 조건으로 세분화합니다.'),
+        ('처리 순서', '① 룰 매칭 시도 → ② 실패 시 폴백(임시) 매핑 → ③ 그래도 실패 시 미매칭 처리'),
+    ]
+    for i, (label, desc) in enumerate(overview_items):
+        r = 5 + i
+        c = ws_guide.cell(row=r, column=2, value=label)
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = GUIDE_WRAP
+        c = ws_guide.cell(row=r, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+
+    r = 9
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='2. 룰 매칭 조건 (4가지 AND 조건)')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    r = 11
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2,
+                      value='모든 조건은 AND로 연결됩니다. 즉, 4가지 조건을 모두 만족해야 해당 룰에 매칭됩니다.')
+    c.font = GUIDE_BODY_FONT
+    c.alignment = GUIDE_WRAP
+
+    conditions = [
+        ('① 포함 업종코드', '가맹점의 업종코드가 룰에 지정된 목록에 있어야 합니다.',
+         '룰: 포함코드=[4108, 5200]\n가맹점 업종코드: 4108 → ✅ 통과\n가맹점 업종코드: 6300 → ❌ 탈락',
+         '조건이 비어있으면(없으면) 모든 업종코드 통과', 50),
+        ('② 제외 업종코드', '가맹점의 업종코드가 룰에 지정된 제외 목록에 없어야 합니다.',
+         '룰: 제외코드=[9999]\n가맹점 업종코드: 4108 → ✅ 통과\n가맹점 업종코드: 9999 → ❌ 탈락',
+         '조건이 비어있으면 제외 없이 모두 통과', 50),
+        ('③ 포함 키워드', '가맹점명이 룰에 지정된 키워드 패턴 중 하나라도 매칭되어야 합니다.\n'
+         'SQL LIKE 문법 지원: %=임의문자열, _=임의1글자. %없으면 자동 %키워드% 처리.\n'
+         '(패턴 문법 상세는 아래 섹션 6 참조)',
+         '룰: 포함키워드=[%마트%, 슈퍼%]\n가맹점명: "하나로마트 강남점" → ✅ (%마트% 매칭)\n'
+         '가맹점명: "스타벅스 역삼점" → ❌ (매칭 패턴 없음)\n'
+         '룰: 포함키워드=[수학학원%]\n가맹점명: "수학학원 강남" → ✅\n가맹점명: "OO수학학원" → ❌',
+         '조건이 비어있으면 모든 가맹점명 통과 (디폴트 룰)', 90),
+        ('④ 제외 키워드', '가맹점명이 룰에 지정된 제외 키워드 패턴 중 하나라도 매칭되면 탈락합니다.\n'
+         'SQL LIKE 문법 지원: %=임의문자열, _=임의1글자. %없으면 자동 %키워드% 처리.\n'
+         '(패턴 문법 상세는 아래 섹션 6 참조)',
+         '룰: 제외키워드=[%배달%, %포장%]\n가맹점명: "하나로마트 강남점" → ✅ 통과\n'
+         '가맹점명: "배달의민족 강남" → ❌ (%배달% 매칭으로 탈락)',
+         '가맹점명이 제외 키워드 패턴에 매칭되면 해당 룰에서 제외됨', 60),
+    ]
+    for i, (title, desc, example, note, example_height) in enumerate(conditions):
+        base_r = 13 + i * 4
+        # 소제목
+        ws_guide.merge_cells(f'B{base_r}:D{base_r}')
+        c = ws_guide.cell(row=base_r, column=2, value=title)
+        c.font = GUIDE_SUBSEC_FONT
+        c.fill = GUIDE_SUBSEC_FILL
+        c.alignment = GUIDE_WRAP
+        # 설명
+        c = ws_guide.cell(row=base_r + 1, column=2, value='설명')
+        c.font = GUIDE_BODY_BOLD
+        c = ws_guide.cell(row=base_r + 1, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[base_r + 1].height = 45 if i >= 2 else None  # 키워드 설명은 3줄
+        # 예시
+        c = ws_guide.cell(row=base_r + 2, column=2, value='예시')
+        c.font = GUIDE_BODY_BOLD
+        ws_guide.merge_cells(f'C{base_r + 2}:D{base_r + 2}')
+        c = ws_guide.cell(row=base_r + 2, column=3, value=example)
+        c.font = GUIDE_BODY_FONT
+        c.fill = GUIDE_EXAMPLE_FILL
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[base_r + 2].height = example_height
+        # 비고
+        c = ws_guide.cell(row=base_r + 3, column=2, value='참고')
+        c.font = GUIDE_BODY_BOLD
+        c = ws_guide.cell(row=base_r + 3, column=3, value=note)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+
+    # ── 섹션 3: 룰 우선순위 ──
+    r = 30
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='3. 룰 매칭 우선순위')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    priority_items = [
+        ('룰 종류',
+         '매핑 룰은 두 종류가 있습니다:\n'
+         '• 카테고리 전용 룰: 특정 왓섭 카테고리에만 적용 (매핑문서에 카테고리가 지정된 룰)\n'
+         '• 공통 룰: 모든 카테고리에 적용 (매핑문서에서 카테고리 칸이 비어있는 룰)'),
+        ('매칭 순서',
+         '① 해당 가맹점의 왓섭 카테고리에 맞는 카테고리 전용 룰을 먼저 검사합니다.\n'
+         '② 전용 룰에서 매칭되지 않으면 공통 룰을 검사합니다.\n'
+         '③ 두 종류 모두에서 매칭되면, 룰ID가 더 낮은(작은 숫자) 룰이 최종 적용됩니다.'),
+        ('룰ID 우선순위',
+         '룰ID 숫자가 작을수록 우선순위가 높습니다.\n'
+         '같은 카테고리에 여러 룰이 있으면 룰ID가 가장 작은 룰부터 검사하고,\n'
+         '4가지 조건(업종코드+키워드)을 모두 통과하는 첫 번째 룰이 최종 결과가 됩니다.'),
+        ('진단 시 유의사항',
+         '"룰 진단 상세" 시트에 공통 룰 ID(예: 1, 2)가 관련 룰로 표시될 수 있습니다.\n'
+         '공통 룰은 모든 카테고리에 대해 검사되므로, 해당 카테고리 전용 룰과\n'
+         '공통 룰의 실패 원인이 함께 표시됩니다.'),
+    ]
+    for i, (label, desc) in enumerate(priority_items):
+        r = 32 + i
+        c = ws_guide.cell(row=r, column=2, value=label)
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = GUIDE_WRAP
+        ws_guide.merge_cells(f'C{r}:D{r}')
+        c = ws_guide.cell(row=r, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[r].height = 55
+
+    # ── 섹션 4: 폴백(임시) 매핑 ──
+    r = 37
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='4. 폴백(임시) 매핑이란?')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    fallback_items = [
+        ('폴백 매핑', '룰 매칭에 실패한 가맹점에 대해, 왓섭 카테고리 기준으로\n'
+                     '미리 정의된 임시 매핑(fallback_mappings.csv)을 적용합니다.'),
+        ('임시매핑 의미', '개발팀이 임시로 지정한 매핑이므로, 정식 룰로 전환이 필요합니다.\n'
+                       '→ 이 리포트의 "매핑 요청 현황" 시트에 임시매핑 건이 표시됩니다.'),
+        ('미매칭', '폴백 매핑으로도 분류되지 않는 건입니다.\n'
+                  '→ 매핑 룰 자체를 신규 등록해야 합니다.'),
+    ]
+    for i, (label, desc) in enumerate(fallback_items):
+        r = 39 + i
+        c = ws_guide.cell(row=r, column=2, value=label)
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = GUIDE_WRAP
+        ws_guide.merge_cells(f'C{r}:D{r}')
+        c = ws_guide.cell(row=r, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[r].height = 40
+
+    # ── 섹션 5: 진단 패턴별 해결 방법 ──
+    r = 43
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='5. 진단 패턴별 해결 방법')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    patterns = [
+        ('매핑 룰 없음', '해당 왓섭 카테고리에 대응하는 매핑 룰이 없습니다.',
+         '매핑 엑셀에 해당 카테고리에 대한 신규 룰을 등록해 주세요.'),
+        ('포함 업종코드 미매칭', '가맹점의 업종코드가 어떤 룰의 포함 업종코드 목록에도 없습니다.',
+         '해당 업종코드를 기존 룰의 포함 목록에 추가하거나,\n업종코드 조건 없는 디폴트 룰을 추가해 주세요.'),
+        ('제외 업종코드 탈락', '가맹점의 업종코드가 룰의 제외 업종코드 목록에 해당합니다.',
+         '제외 업종코드 목록을 재검토하여, 해당 업종코드의 제외가 적절한지 확인해 주세요.'),
+        ('포함 키워드 미매칭', '가맹점명이 어떤 룰의 포함 키워드 패턴에도 매칭되지 않습니다.\n'
+         '(SQL LIKE 문법: %=임의문자열, _=임의1글자)',
+         '키워드 조건 없는 디폴트 룰을 추가하거나,\n해당 유형의 가맹점명에 맞는 키워드 패턴을 기존 룰에 추가해 주세요.\n'
+         '예) %마트%, 수학학원%, %수학%학원%'),
+        ('제외 키워드 탈락', '가맹점명이 룰의 제외 키워드 패턴에 매칭되어 제외되었습니다.\n'
+         '(SQL LIKE 문법: %=임의문자열, _=임의1글자)',
+         '제외 키워드 패턴이 과도하게 넓은 범위를 차단하고 있는지 검토해 주세요.\n'
+         '필요시 제외 키워드를 삭제하거나 더 구체적인 패턴으로 변경해 주세요.'),
+        ('복합 원인', '하나의 카테고리에 여러 룰이 있고, 각 룰의 실패 원인이 서로 다릅니다.\n'
+         '(예: 일부 룰은 업종코드 미등록, 일부 룰은 키워드 불일치)',
+         '"룰 진단 상세" 시트의 "조치 방법"에 우선순위가 표시됩니다.\n'
+         '1순위부터 순서대로 조치해 주세요.\n'
+         '일반적으로 키워드 범위 확대 → 업종코드 추가 순서를 권장합니다.'),
+    ]
+    for i, (pattern_name, cause, solution) in enumerate(patterns):
+        base_r = 45 + i * 3
+        ws_guide.merge_cells(f'B{base_r}:B{base_r + 1}')
+        c = ws_guide.cell(row=base_r, column=2, value=pattern_name)
+        c.font = GUIDE_SUBSEC_FONT
+        c.fill = GUIDE_SUBSEC_FILL
+        c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        c = ws_guide.cell(row=base_r, column=3, value=cause)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        c = ws_guide.cell(row=base_r, column=4, value='원인')
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = CENTER
+        c = ws_guide.cell(row=base_r + 1, column=3, value=solution)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        c = ws_guide.cell(row=base_r + 1, column=4, value='▶ 조치')
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = CENTER
+        ws_guide.row_dimensions[base_r + 1].height = 40
+
+    # ── 섹션 6: 키워드 패턴(SQL LIKE) 문법 안내 ──
+    r = 64
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='6. 키워드 패턴(SQL LIKE) 문법 안내')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    r = 66
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2,
+                      value='포함/제외 키워드에 SQL LIKE 스타일의 와일드카드 패턴을 사용할 수 있습니다.\n'
+                            '% 기호가 없는 기존 키워드는 자동으로 %키워드%로 처리되어 기존과 동일하게 동작합니다.')
+    c.font = GUIDE_BODY_FONT
+    c.alignment = GUIDE_WRAP
+    ws_guide.row_dimensions[r].height = 35
+
+    # 와일드카드 기호 설명 테이블 헤더
+    r = 68
+    for col_idx, header in enumerate(['기호', '의미', '예시'], start=2):
+        c = ws_guide.cell(row=r, column=col_idx, value=header)
+        c.font = GUIDE_SUBSEC_FONT
+        c.fill = GUIDE_SUBSEC_FILL
+        c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    like_symbols = [
+        ('%', '0개 이상의 임의 문자열', '%마트% → "하나로마트 강남점" ✅  "마트" ✅  "스타벅스" ❌'),
+        ('_', '정확히 1개의 임의 글자', '%수학_원% → "수학학원" ✅  "수학교원" ✅  "수학원" ❌'),
+        ('(없음)', '자동으로 %키워드% 처리\n(하위호환)', '마트 → %마트%와 동일하게 동작'),
+    ]
+    for i, (symbol, meaning, example) in enumerate(like_symbols):
+        row = r + 1 + i
+        c = ws_guide.cell(row=row, column=2, value=symbol)
+        c.font = Font(name='맑은 고딕', size=12, bold=True)
+        c.alignment = Alignment(horizontal='center', vertical='center')
+        c = ws_guide.cell(row=row, column=3, value=meaning)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        c = ws_guide.cell(row=row, column=4, value=example)
+        c.font = GUIDE_BODY_FONT
+        c.fill = GUIDE_EXAMPLE_FILL
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[row].height = 30
+
+    # 실전 패턴 예시
+    r = 73
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='실전 패턴 예시')
+    c.font = GUIDE_SUBSEC_FONT
+    c.fill = GUIDE_SUBSEC_FILL
+    c.alignment = GUIDE_WRAP
+
+    # 실전 예시 테이블 헤더
+    r = 74
+    for col_idx, header in enumerate(['패턴', '설명', '매칭 결과'], start=2):
+        c = ws_guide.cell(row=r, column=col_idx, value=header)
+        c.font = GUIDE_SUBSEC_FONT
+        c.fill = GUIDE_SUBSEC_FILL
+        c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    like_examples = [
+        ('%수학학원%', '가맹점명 어디에든 "수학학원"이 포함',
+         '"OO수학학원 강남" ✅  "수학학원" ✅  "영어학원" ❌'),
+        ('수학학원%', '"수학학원"으로 시작하는 가맹점명',
+         '"수학학원 강남" ✅  "OO수학학원" ❌'),
+        ('%수학학원', '"수학학원"으로 끝나는 가맹점명',
+         '"OO수학학원" ✅  "수학학원 강남" ❌'),
+        ('%수학%학원%', '"수학"과 "학원"이 순서대로 포함',
+         '"수학전문학원" ✅  "수학 교육 학원" ✅  "영어학원" ❌'),
+        ('수학학원', '% 없으면 자동 %수학학원% 처리',
+         '"OO수학학원 강남" ✅  (기존과 동일)'),
+    ]
+    for i, (pattern, desc, result) in enumerate(like_examples):
+        row = r + 1 + i
+        c = ws_guide.cell(row=row, column=2, value=pattern)
+        c.font = Font(name='Consolas', size=10, bold=True)
+        c.alignment = Alignment(horizontal='center', vertical='center')
+        c = ws_guide.cell(row=row, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        c = ws_guide.cell(row=row, column=4, value=result)
+        c.font = GUIDE_BODY_FONT
+        c.fill = GUIDE_EXAMPLE_FILL
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[row].height = 25
+
+    # ── 섹션 7: 리포트 시트 구성 안내 ──
+    r = 81
+    ws_guide.merge_cells(f'B{r}:D{r}')
+    c = ws_guide.cell(row=r, column=2, value='7. 리포트 시트 구성 안내')
+    c.font = GUIDE_SECTION_FONT
+    c.fill = GUIDE_SECTION_FILL
+    c.alignment = CENTER
+
+    sheet_guide = [
+        ('시트1: 매핑 요청 현황', '카테고리별 요약 — 가맹점수, 매핑 결과, 실패 원인 요약,\n'
+                               '조치 방법(우선순위 포함), 비고(합의사항)를 한눈에 확인'),
+        ('시트2: 가맹점 목록', '개별 가맹점 상세 — 어떤 가맹점이 임시매핑/미매칭인지\n'
+                            '가맹점번호, 가맹점명, 업종코드, 왓섭 카테고리, KB 매핑 결과 확인'),
+        ('시트3: 룰 진단 상세', '카테고리별 통합 진단 — 업종코드 분포, 실패 원인 요약,\n'
+                             '조치 방법(우선순위), 관련 룰ID를 카테고리당 1행으로 정리'),
+        ('시트4: 매핑 로직 안내', '본 시트 — 매핑 방식, 룰 우선순위, 키워드 패턴 문법, 진단 패턴 설명'),
+    ]
+    for i, (sheet_name, desc) in enumerate(sheet_guide):
+        r = 83 + i
+        c = ws_guide.cell(row=r, column=2, value=sheet_name)
+        c.font = GUIDE_BODY_BOLD
+        c.alignment = GUIDE_WRAP
+        ws_guide.merge_cells(f'C{r}:D{r}')
+        c = ws_guide.cell(row=r, column=3, value=desc)
+        c.font = GUIDE_BODY_FONT
+        c.alignment = GUIDE_WRAP
+        ws_guide.row_dimensions[r].height = 35
+
+    # 시트4 인쇄 설정
+    ws_guide.sheet_properties.pageSetUpPr = None
+    ws_guide.print_area = 'A1:D87'
+
     wb.save(report_path)
 
 
-def _generate_mapping_request_report(fallback_results, still_unmatched_df=None):
-    """매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합).
+def _generate_mapping_request_report(fallback_results, still_unmatched_df=None,
+                                     diagnostics=None):
+    """매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합 + 진단).
 
     하나의 엑셀 파일에 두 종류를 합쳐서 생성:
     - 임시매핑: 개발자가 임시로 매핑한 건 → 정식 룰 반영 요청
@@ -975,8 +1498,9 @@ def _generate_mapping_request_report(fallback_results, still_unmatched_df=None):
     Args:
         fallback_results: 폴백 매핑 결과 리스트 (임시매핑 건)
         still_unmatched_df: 폴백으로도 안 된 미매칭 DataFrame (없으면 None)
+        diagnostics: 카테고리별 진단 결과 리스트 (없으면 None)
     """
-    report_path = Path(__file__).resolve().parent.parent / 'reports' / '마케팅신업종_매핑_요청_리포트.xlsx'
+    report_path = Path(__file__).resolve().parent.parent.parent / 'reports' / '마케팅신업종_매핑_요청_리포트.xlsx'
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
     rename_map = {
@@ -1015,16 +1539,9 @@ def _generate_mapping_request_report(fallback_results, still_unmatched_df=None):
         temp_df['상태'] = '임시매핑'
         parts.append(temp_df)
 
-    # ── 2) 미매칭 건 ──
+    # ── 2) 미매칭 건 ── (폐업 가맹점은 SELECT 단계에서 이미 제외됨)
     if still_unmatched_df is not None and not still_unmatched_df.empty:
-        # 폐업 가맹점 제외
         active_df = still_unmatched_df
-        if '폐업여부' in still_unmatched_df.columns:
-            active_df = still_unmatched_df[still_unmatched_df['폐업여부'] != 1]
-            closed_cnt = len(still_unmatched_df) - len(active_df)
-            if closed_cnt > 0:
-                logger.info(f"  폐업 가맹점 제외: {closed_cnt:,}건 → 리포트 대상: {len(active_df):,}건")
-
         if not active_df.empty:
             available_cat = [c for c in cat_src if c in active_df.columns]
             unmatch_df = (
@@ -1050,25 +1567,357 @@ def _generate_mapping_request_report(fallback_results, still_unmatched_df=None):
     report_df = report_df.sort_values(['상태', '가맹점수'], ascending=[True, False])
     report_df = report_df.fillna('')
 
+    # ── 진단 정보 머지 (diagnostics가 있으면) ──
+    if diagnostics:
+        diag_rows = []
+        for d in diagnostics:
+            ck = d['category_key']
+            diag_rows.append({
+                '상태': d['status'],
+                '왓섭_대분류': ck[0] or '',
+                '왓섭_중분류': ck[1] or '',
+                '왓섭_소분류': ck[2] or '',
+                '왓섭_세분류': ck[3] or '',
+                '왓섭_세세분류': ck[4] or '',
+                '미매칭_원인': ', '.join(
+                    f"{_PATTERN_KO.get(p, p)}({c}개 룰)"
+                    for p, c in sorted(d.get('failure_counts', {}).items(),
+                                       key=lambda x: -x[1])
+                ) or _PATTERN_KO.get(d['diagnosis_pattern'], ''),
+                '해결_가이드': d.get('action_summary', '') or d.get('resolution_guide', ''),
+                '비고_합의사항': d.get('bigo_notes', ''),
+            })
+        diag_df = pd.DataFrame(diag_rows)
+        join_cols = ['상태', '왓섭_대분류', '왓섭_중분류', '왓섭_소분류',
+                     '왓섭_세분류', '왓섭_세세분류']
+        report_df = report_df.merge(
+            diag_df[join_cols + ['미매칭_원인', '해결_가이드', '비고_합의사항']],
+            on=join_cols, how='left',
+        )
+        report_df[['미매칭_원인', '해결_가이드', '비고_합의사항']] = (
+            report_df[['미매칭_원인', '해결_가이드', '비고_합의사항']].fillna('')
+        )
+    else:
+        report_df['미매칭_원인'] = ''
+        report_df['해결_가이드'] = ''
+        report_df['비고_합의사항'] = ''
+
     # 가맹점 개별 목록 준비
     fallback_detail_df = pd.DataFrame(fallback_results) if fallback_results else None
-    # 미매칭: 폐업 제외한 active_df 사용 (위에서 이미 필터링됨)
+    # 미매칭: 폐업 가맹점은 SELECT 단계에서 이미 제외됨
     unmatched_detail_df = None
     if still_unmatched_df is not None and not still_unmatched_df.empty:
-        _active = still_unmatched_df
-        if '폐업여부' in still_unmatched_df.columns:
-            _active = still_unmatched_df[still_unmatched_df['폐업여부'] != 1]
-        if not _active.empty:
-            unmatched_detail_df = _active
+        unmatched_detail_df = still_unmatched_df
 
     _write_formatted_report(report_df, report_path,
                             fallback_detail_df=fallback_detail_df,
-                            unmatched_detail_df=unmatched_detail_df)
+                            unmatched_detail_df=unmatched_detail_df,
+                            diagnostics=diagnostics)
     temp_cnt = sum(1 for p in parts if '임시매핑' in p['상태'].values)
     unmatch_cnt = len(report_df[report_df['상태'] == '미매칭']) if '상태' in report_df.columns else 0
     total_merchants = report_df['가맹점수'].sum()
     logger.info(f"  매핑 요청 리포트 저장: {report_path}")
     logger.info(f"    임시매핑 {len(report_df[report_df['상태'] == '임시매핑'])}건 + 미매칭 {unmatch_cnt}건 = 총 {len(report_df)}건 ({total_merchants:,} 가맹점)")
+
+
+# ============================================================
+# 폴백/미매칭 진단 함수 — 리포트 원인 분석용
+# ============================================================
+_PATTERN_KO = {
+    'NO_RULES': '이 카테고리에 매핑 룰 없음',
+    'INCLUDE_CODE_FAIL': '구업종코드가 룰에 미등록',
+    'EXCLUDE_CODE_FAIL': '구업종코드가 룰에서 제외됨',
+    'INCLUDE_KW_FAIL': '가맹점명에 필수 키워드 없음',
+    'EXCLUDE_KW_FAIL': '가맹점명에 제외 키워드 포함됨',
+}
+
+
+def _extract_bigo_annotations(bigo_text):
+    """비고 텍스트에서 [KB]/[WS] 태그를 파싱하여 합의 내용 추출."""
+    if not bigo_text or pd.isna(bigo_text):
+        return ''
+    text = str(bigo_text).strip()
+    if not text:
+        return ''
+    return text
+
+
+def _build_resolution_guide(pattern, failed_rules, merchant):
+    """패턴별 해결 가이드 텍스트 생성.
+
+    사무직 담당자가 매핑문서를 수정할 때 바로 참고할 수 있도록
+    구체적인 상황 설명과 조치 방법을 안내합니다.
+    """
+    raw_code = merchant.get('가맹점업종코드')
+    m_code = str(raw_code) if raw_code and not pd.isna(raw_code) and str(raw_code).strip() else ''
+    m_name = str(merchant.get('가맹점명', '') or '')
+    has_code = bool(m_code)
+
+    if pattern == 'NO_RULES':
+        guide = (
+            "이 왓섭 카테고리에 해당하는 매핑 룰이 아직 없습니다.\n"
+            "▶ 조치: 매핑문서 '카테고리매핑_취합본_수정' 시트에 이 카테고리에 대한 새 룰을 추가해 주세요."
+        )
+    elif pattern == 'INCLUDE_CODE_FAIL':
+        if has_code:
+            guide = (
+                f"이 카테고리에 룰은 있지만, 가맹점의 구업종코드({m_code})가 룰에 등록되어 있지 않습니다.\n"
+                f"▶ 조치 A: 매핑문서에서 이 카테고리 룰의 '구업종코드(포함)' 셀에 {m_code}를 추가해 주세요.\n"
+                f"▶ 조치 B: 또는 구업종코드 칸을 비워서 모든 업종코드를 허용하는 디폴트 룰을 만들어 주세요."
+            )
+        else:
+            guide = (
+                "이 카테고리에 룰은 있지만, 가맹점에 구업종코드가 없어서 매칭되지 않았습니다.\n"
+                "▶ 조치: 매핑문서에서 이 카테고리에 구업종코드 칸을 비워둔 디폴트 룰을 추가해 주세요.\n"
+                "  (구업종코드가 비어있는 룰은 업종코드와 상관없이 카테고리만으로 매핑됩니다)"
+            )
+    elif pattern == 'EXCLUDE_CODE_FAIL':
+        guide = (
+            f"가맹점의 구업종코드({m_code})가 룰의 '구업종코드(제외)' 목록에 포함되어 제외되었습니다.\n"
+            f"▶ 조치 A: 매핑문서에서 해당 룰의 '구업종코드(제외)' 셀에서 {m_code}를 삭제해 주세요.\n"
+            f"▶ 조치 B: 또는 이 업종코드를 위한 별도 룰을 새로 추가해 주세요."
+        )
+    elif pattern == 'INCLUDE_KW_FAIL':
+        guide = (
+            f"이 카테고리에 룰은 있지만, 가맹점명 '{m_name}'이 룰의 포함 키워드 패턴에 매칭되지 않습니다.\n"
+            f"▶ 조치 A: 매핑문서에서 해당 룰의 '키워드(포함)' 셀에 관련 키워드 패턴을 추가해 주세요.\n"
+            f"  (SQL LIKE 문법: %=임의문자열, _=임의1글자. %없으면 자동 %키워드% 처리)\n"
+            f"▶ 조치 B: 또는 키워드 칸을 비워서 모든 가맹점명을 허용하는 디폴트 룰을 만들어 주세요."
+        )
+    elif pattern == 'EXCLUDE_KW_FAIL':
+        guide = (
+            f"가맹점명 '{m_name}'이 룰의 '키워드(제외)' 패턴에 매칭되어 제외되었습니다.\n"
+            f"▶ 조치 A: 매핑문서에서 해당 룰의 '키워드(제외)' 셀의 패턴을 수정해 주세요.\n"
+            f"  (SQL LIKE 문법: %=임의문자열, _=임의1글자. %없으면 자동 %키워드% 처리)\n"
+            f"▶ 조치 B: 또는 이 가맹점을 위한 예외 룰을 새로 추가해 주세요."
+        )
+    else:
+        guide = '원인 분석이 필요합니다.'
+
+    if failed_rules:
+        rule_ids = [str(r['룰ID']) for r in failed_rules if r.get('룰ID')]
+        if rule_ids:
+            guide += f"\n▶ 관련 룰ID: {', '.join(rule_ids[:10])}"
+
+    return guide
+
+
+def _build_action_summary(failure_counts, failed_rules, merchant,
+                          common_rule_ids=None):
+    """실패 패턴 조합을 분석하여 사무직용 통합 조치 요약 생성.
+
+    복합 원인(구업종코드 + 키워드 등)일 때 우선순위를 명시하여
+    작업자가 매핑문서에서 무엇부터 수정해야 하는지 바로 알 수 있게 한다.
+    """
+    _common_ids = common_rule_ids or set()
+    patterns = set(failure_counts.keys())
+    raw_code = merchant.get('가맹점업종코드')
+    m_code = str(raw_code).strip() if raw_code and not pd.isna(raw_code) and str(raw_code).strip() else ''
+    m_code_display = m_code if m_code else '(없음)'
+
+    if not patterns:
+        return '원인 분석이 필요합니다.'
+
+    lines = []
+    has_code_fail = 'INCLUDE_CODE_FAIL' in patterns
+    has_kw_fail = 'INCLUDE_KW_FAIL' in patterns
+    has_excl_code = 'EXCLUDE_CODE_FAIL' in patterns
+    has_excl_kw = 'EXCLUDE_KW_FAIL' in patterns
+
+    # ── 키워드 수집 (INCLUDE_KW_FAIL 룰에서) ──
+    kw_set = set()
+    for fr in failed_rules:
+        if fr.get('실패_패턴') == 'INCLUDE_KW_FAIL':
+            detail = fr.get('실패_상세', '')
+            # "룰 포함키워드=수학학원 / 영어학원" 형태에서 추출
+            if '룰 포함키워드=' in detail:
+                kw_part = detail.split('룰 포함키워드=', 1)[1]
+                kw_set.update(kw.strip() for kw in kw_part.split(' / ') if kw.strip())
+
+    # ── 패턴 조합별 조치 안내 ──
+    if has_code_fail and has_kw_fail:
+        # 복합: 구업종코드 + 키워드
+        code_cnt = failure_counts.get('INCLUDE_CODE_FAIL', 0)
+        kw_cnt = failure_counts.get('INCLUDE_KW_FAIL', 0)
+        lines.append(f"▶ 복합 원인: 업종코드 미등록({code_cnt}개 룰) + 키워드 불일치({kw_cnt}개 룰)")
+        lines.append("  1순위: '키워드(포함)' 범위 확대 또는 비우기")
+        if kw_set:
+            lines.append(f"    현재 키워드: {', '.join(sorted(kw_set)[:8])}")
+        lines.append(f"  2순위: '구업종코드(포함)'에 {m_code_display} 추가 검토")
+
+    elif has_kw_fail and not has_code_fail:
+        # 키워드만 문제
+        lines.append("▶ 조치: 해당 룰의 '키워드(포함)' 범위 확대 또는 키워드 비우기 (디폴트 룰)")
+        if kw_set:
+            lines.append(f"  현재 키워드: {', '.join(sorted(kw_set)[:8])}")
+
+    elif has_code_fail and not has_kw_fail:
+        # 구업종코드만 문제
+        lines.append(f"▶ 조치: 해당 룰의 '구업종코드(포함)'에 {m_code_display} 추가")
+
+    elif has_excl_code:
+        lines.append(f"▶ 조치: 해당 룰의 '구업종코드(제외)'에서 {m_code_display} 삭제")
+
+    elif has_excl_kw:
+        matched_kw = set()
+        for fr in failed_rules:
+            if fr.get('실패_패턴') == 'EXCLUDE_KW_FAIL':
+                detail = fr.get('실패_상세', '')
+                if '탈락 키워드=' in detail:
+                    kw_part = detail.split('탈락 키워드=', 1)[1]
+                    matched_kw.update(kw.strip() for kw in kw_part.split(' / ') if kw.strip())
+        lines.append("▶ 조치: 해당 룰의 '키워드(제외)' 수정 필요")
+        if matched_kw:
+            lines.append(f"  탈락 키워드: {', '.join(sorted(matched_kw)[:8])}")
+
+    else:
+        # 기타 조합
+        for pat in patterns:
+            lines.append(f"▶ {_PATTERN_KO.get(pat, pat)}")
+
+    # 관련 룰ID (공통 룰 제외)
+    rule_ids = sorted(
+        set(str(fr['룰ID']) for fr in failed_rules
+            if fr.get('룰ID') and str(fr['룰ID']) not in _common_ids),
+        key=lambda x: int(x) if x.isdigit() else float('inf'),
+    )
+    if rule_ids:
+        lines.append(f"▶ 관련 룰ID: {', '.join(rule_ids[:10])}")
+
+    return '\n'.join(lines)
+
+
+def _diagnose_unmatched_reason(merchant, common_rules, category_rules):
+    """미매칭/폴백 가맹점 1건의 실패 원인을 진단.
+
+    Returns:
+        dict: {diagnosis_pattern, candidate_rules_count, failed_rules,
+               bigo_notes, resolution_guide}
+    """
+    raw_code = merchant.get('가맹점업종코드', '')
+    merchant_code = '' if raw_code is None or (isinstance(raw_code, float) and pd.isna(raw_code)) else str(raw_code).strip()
+    merchant_name = str(merchant.get('가맹점명', '') or '')
+
+    cat_key = (
+        normalize_key_part(merchant.get('왓섭_대분류_카테고리명')),
+        normalize_key_part(merchant.get('왓섭_중분류_카테고리명')),
+        normalize_key_part(merchant.get('왓섭_소분류_카테고리명')),
+        normalize_key_part(merchant.get('왓섭_세분류_카테고리명')),
+        normalize_key_part(merchant.get('왓섭_세세분류_카테고리명')),
+    )
+
+    common_rule_ids = {str(r.get('룰ID')) for r in common_rules if r.get('룰ID')}
+    candidate_rules = list(category_rules.get(cat_key, [])) + list(common_rules)
+
+    if not candidate_rules:
+        guide = _build_resolution_guide('NO_RULES', [], merchant)
+        return {
+            'diagnosis_pattern': 'NO_RULES',
+            'candidate_rules_count': 0,
+            'failed_rules': [],
+            'bigo_notes': '',
+            'resolution_guide': guide,
+        }
+
+    failed_rules = []
+    failure_counts = defaultdict(int)
+
+    for rule in candidate_rules:
+        failure_step = None
+        detail = ''
+
+        include_codes = rule['_include_codes']
+        mc_display = merchant_code if merchant_code else '(없음)'
+        if include_codes is not None and merchant_code not in include_codes:
+            failure_step = 'INCLUDE_CODE_FAIL'
+            detail = (f"가맹점 업종코드={mc_display}, "
+                      f"룰 허용 업종코드={' '.join(sorted(include_codes)[:10])}")
+        elif rule['_exclude_codes'] is not None and merchant_code in rule['_exclude_codes']:
+            failure_step = 'EXCLUDE_CODE_FAIL'
+            detail = (f"가맹점 업종코드={mc_display}, "
+                      f"룰 제외 업종코드={' '.join(sorted(rule['_exclude_codes'])[:10])}")
+        elif rule['_include_keywords'] is not None and not any(
+                kw.search(merchant_name) for kw in rule['_include_keywords']):
+            failure_step = 'INCLUDE_KW_FAIL'
+            detail = (f"가맹점명={merchant_name}, "
+                      f"룰 포함키워드={' / '.join(_like_pattern_display(kw) for kw in rule['_include_keywords'][:10])}")
+        elif rule['_exclude_keywords'] is not None and any(
+                kw.search(merchant_name) for kw in rule['_exclude_keywords']):
+            matched_kw = [kw for kw in rule['_exclude_keywords'] if kw.search(merchant_name)]
+            failure_step = 'EXCLUDE_KW_FAIL'
+            detail = (f"가맹점명={merchant_name}, "
+                      f"탈락 키워드={' / '.join(_like_pattern_display(kw) for kw in matched_kw)}")
+
+        if failure_step:
+            failure_counts[failure_step] += 1
+            if len(failed_rules) < 5:
+                failed_rules.append({
+                    '룰ID': rule.get('룰ID'),
+                    '실패_패턴': failure_step,
+                    '실패_조건': _PATTERN_KO.get(failure_step, failure_step),
+                    '실패_상세': detail,
+                    'KB_마케팅신업종': rule.get('KB_마케팅신업종', ''),
+                    '비고': _extract_bigo_annotations(rule.get('비고')),
+                })
+
+    primary = max(failure_counts, key=failure_counts.get) if failure_counts else 'NO_RULES'
+
+    bigo_list = [str(r.get('비고', '')) for r in candidate_rules
+                 if r.get('비고') and not pd.isna(r.get('비고'))]
+    bigo_notes = '\n'.join(dict.fromkeys(bigo_list))  # 중복 제거, 순서 유지
+
+    guide = _build_resolution_guide(primary, failed_rules, merchant)
+    action_summary = _build_action_summary(failure_counts, failed_rules, merchant,
+                                           common_rule_ids=common_rule_ids)
+
+    return {
+        'diagnosis_pattern': primary,
+        'candidate_rules_count': len(candidate_rules),
+        'failed_rules': failed_rules,
+        'failure_counts': dict(failure_counts),
+        'action_summary': action_summary,
+        'common_rule_ids': common_rule_ids,
+        'bigo_notes': bigo_notes,
+        'resolution_guide': guide,
+    }
+
+
+def _diagnose_batch(merchants_list, common_rules, category_rules, status_label):
+    """미매칭/폴백 가맹점을 카테고리별 그룹핑 후 대표 1건씩 진단.
+
+    Returns:
+        list[dict]: 카테고리별 진단 결과
+    """
+    cat_groups = defaultdict(list)
+    for m in merchants_list:
+        cat_key = (
+            normalize_key_part(m.get('왓섭_대분류_카테고리명')),
+            normalize_key_part(m.get('왓섭_중분류_카테고리명')),
+            normalize_key_part(m.get('왓섭_소분류_카테고리명')),
+            normalize_key_part(m.get('왓섭_세분류_카테고리명')),
+            normalize_key_part(m.get('왓섭_세세분류_카테고리명')),
+        )
+        cat_groups[cat_key].append(m)
+
+    diagnostics = []
+    for cat_key, merchants in cat_groups.items():
+        representative = merchants[0]
+        diag = _diagnose_unmatched_reason(representative, common_rules, category_rules)
+        diag['category_key'] = cat_key
+        diag['status'] = status_label
+        diag['merchant_count'] = len(merchants)
+        diag['representative_name'] = str(representative.get('가맹점명', '') or '')
+        _rc = representative.get('가맹점업종코드', '')
+        diag['representative_code'] = '' if _rc is None or (isinstance(_rc, float) and pd.isna(_rc)) else str(_rc).strip()
+        # 업종코드 분포 수집 (상위 10개)
+        code_counter = Counter(
+            str(m.get('가맹점업종코드', '') or '').strip() or '(없음)'
+            for m in merchants
+        )
+        diag['code_distribution'] = code_counter.most_common(10)
+        diagnostics.append(diag)
+
+    return diagnostics
 
 
 def _apply_fallback_mappings(df_merchants, matched_pks):
@@ -1540,8 +2389,9 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     # SQL 쿼리 작성
     # - 대상 테이블에서 직접 카테고리명 컬럼 조회 (온톨로지 JOIN 불필요)
     # - 기존 마케팅신업종 값도 함께 조회 (변경 내역 비교용)
-    # 폐업여부: 리포트에서 폐업 가맹점 제외용
+    # 폐업 가맹점은 매핑 대상에서 제외 (업종코드 NULL → 룰 매칭 불가)
     closed_col = '폐업여부' if '폐업여부' in existing_cols else None
+    closed_filter = f"AND 폐업여부 != 1" if closed_col else ""
     query = f"""
         SELECT
             가맹점번호, {name_select}, 가맹점업종코드, 왓섭_카테고리코드,
@@ -1552,9 +2402,9 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
             마케팅신업종세분류구분명 as 기존_세분류,
             마케팅신업종세세분류구분명 as 기존_세세분류,
             마케팅신업종세세분류구분코드 as 기존_세세코드
-            {', 폐업여부' if closed_col else ''}
         FROM {target_table}
         WHERE 왓섭_대분류_카테고리명 IS NOT NULL
+            {closed_filter}
     """
 
     # DB에서 가맹점 데이터 조회
@@ -1563,7 +2413,8 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
         df_merchants = pd.read_sql(query, conn)
 
     excluded = total_cnt - len(df_merchants)
-    logger.info(f"가맹점 로드 완료: 전체 {total_cnt:,}건 → 대상 {len(df_merchants):,}건 (카테고리 NULL 제외: {excluded:,}건)")
+    logger.info(f"가맹점 로드 완료: 전체 {total_cnt:,}건 → 대상 {len(df_merchants):,}건 "
+                f"(제외 {excluded:,}건: 카테고리 NULL + 폐업)")
 
     # ========================================================
     # Step 3: 멀티프로세싱 매핑
@@ -1627,10 +2478,21 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
         else:
             logger.info("  폴백 처리 후 미매칭 0건 — 전체 매핑 완료!")
 
-        # ── 매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합) ──
+        # ── 폴백/미매칭 원인 진단 ──
+        diagnostics = []
+        if fallback_results:
+            diagnostics.extend(
+                _diagnose_batch(fallback_results, common_rules, category_rules, '임시매핑'))
+        if not still_unmatched_df.empty:
+            diagnostics.extend(
+                _diagnose_batch(still_unmatched_df.to_dict('records'),
+                                common_rules, category_rules, '미매칭'))
+
+        # ── 매핑 요청 리포트 생성 (사무직 전달용 — 임시매핑 + 미매칭 통합 + 진단) ──
         _generate_mapping_request_report(
             fallback_results,
             still_unmatched_df if not still_unmatched_df.empty else None,
+            diagnostics=diagnostics,
         )
     else:
         logger.info("미매칭 0건 — 전체 매핑 완료!")

@@ -16,6 +16,9 @@ wheels/
 .DS_Store
 Thumbs.db
 
+# Excel temp files
+~$*
+
 # IDE
 .idea/
 .vscode/
