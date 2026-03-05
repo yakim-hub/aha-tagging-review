@@ -36,16 +36,16 @@ import sys
 import time
 from pathlib import Path
 
-from config import step
-from helpers import import_korean_module, run_parallel
-
-# 프로젝트 루트
+# 프로젝트 루트 / 소스 디렉토리
 PROJECT_ROOT = Path(__file__).resolve().parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 import pandas as pd
 
+from config import step
+from helpers import import_korean_module, run_parallel
 from db_utils import NcpDB
 
 logging.basicConfig(
@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 # DB 스키마 기본값
 SOURCE_DB = "merchant_mart"
 DEST_DB = "merchant_store"
+STAGE_DB = "merchant_stage"
 
 
 # ============================================================
@@ -131,6 +132,136 @@ def step_copy(db: NcpDB, common_table: str, review_table: str | None,
 
 
 # ============================================================
+# Stage 테이블 준비 (매핑 테스트용 경량 테이블)
+# ============================================================
+#
+# 목적:
+#   사무직 담당자가 매핑 Dry-Run 테스트 시 바라보는 전용 테이블.
+#   merchant_store의 공통정보 테이블(31+ 컬럼)에서 매핑에 필요한
+#   14개 컬럼만 추출하여 merchant_stage에 경량 테이블로 생성합니다.
+#
+# 사용 시점:
+#   개발자가 매월 파이프라인 실행 후 (또는 DB 데이터 변경 후) 1회 실행.
+#   사무직 담당자는 이 테이블의 캐시만 사용하므로 DB 변동을 신경쓰지 않아도 됩니다.
+#
+# 테이블명 규칙:
+#   {원본 테이블명}_{YYYYMMDD} (생성일 타임스탬프)
+#   예: kb_왓섭_공통정보_2월전달용_20260227
+#   → 테이블명으로 언제 생성된 데이터인지 바로 확인 가능
+#
+# 포함 컬럼 (14개):
+#   - 가맹점번호:              PK, 가맹점 식별자
+#   - 가맹점명:                키워드 매칭 대상 (룰의 포함/제외키워드와 비교)
+#   - 가맹점업종코드:          업종코드 매칭 대상 (룰의 포함/제외업종코드와 비교)
+#   - 왓섭_카테고리코드:       왓섭 카테고리 식별 코드
+#   - 왓섭_대분류_카테고리명:  룰 인덱싱 키 (5단계 카테고리 중 1단계)
+#   - 왓섭_중분류_카테고리명:  룰 인덱싱 키 (2단계)
+#   - 왓섭_소분류_카테고리명:  룰 인덱싱 키 (3단계)
+#   - 왓섭_세분류_카테고리명:  룰 인덱싱 키 (4단계)
+#   - 왓섭_세세분류_카테고리명: 룰 인덱싱 키 (5단계)
+#   - 마케팅신업종대분류구분명:  매핑 결과 (대분류)
+#   - 마케팅신업종중분류구분명:  매핑 결과 (중분류)
+#   - 마케팅신업종세분류구분명:  매핑 결과 (세분류)
+#   - 마케팅신업종세세분류구분명: 매핑 결과 (세세분류)
+#   - 마케팅신업종세세분류구분코드: 매핑 결과 코드
+#
+_STAGE_COLUMNS = [
+    "가맹점번호",              # PK
+    "왓섭_가맹점명",           # 키워드 매칭 대상
+    "가맹점업종코드",          # 업종코드 매칭 대상
+    "왓섭_카테고리코드",       # 카테고리 식별
+    "왓섭_대분류_카테고리명",  # 룰 인덱싱 (1단계)
+    "왓섭_중분류_카테고리명",  # 룰 인덱싱 (2단계)
+    "왓섭_소분류_카테고리명",  # 룰 인덱싱 (3단계)
+    "왓섭_세분류_카테고리명",  # 룰 인덱싱 (4단계)
+    "왓섭_세세분류_카테고리명",  # 룰 인덱싱 (5단계)
+    "마케팅신업종대분류구분명",  # 기존 매핑 결과
+    "마케팅신업종중분류구분명",
+    "마케팅신업종세분류구분명",
+    "마케팅신업종세세분류구분명",
+    "마케팅신업종세세분류구분코드",
+]
+
+
+def prepare_stage_table(
+    common_table: str,
+    source_db: str = DEST_DB,
+    stage_db: str = STAGE_DB,
+) -> str:
+    """매핑 테스트용 경량 stage 테이블을 생성합니다.
+
+    merchant_store의 공통정보 테이블에서 매핑에 필요한 14개 컬럼만 추출하여
+    merchant_stage에 타임스탬프 테이블명으로 생성합니다.
+
+    테이블명 형식: 마케팅신업종_매핑_테스트_테이블_{YYYYMMDD_HHMMSS}
+    예: 마케팅신업종_매핑_테스트_테이블_20260227_143052
+
+    이 함수는 개발자가 실행합니다. 사무직 담당자는 생성된 테이블의
+    캐시(.cache/)만 사용하므로 DB 변동을 직접 관리할 필요가 없습니다.
+
+    Args:
+        common_table: 원본 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)
+        source_db: 원본 DB 스키마 (기본: merchant_store)
+        stage_db: stage DB 스키마 (기본: merchant_stage)
+
+    Returns:
+        생성된 stage 테이블명 (타임스탬프 포함)
+    """
+    from datetime import datetime as dt
+
+    timestamp = dt.now().strftime('%Y%m%d_%H%M%S')
+    stage_table = f"마케팅신업종_매핑_테스트_테이블_{timestamp}"
+    src = f"{source_db}.{common_table}"
+    dst = f"{stage_db}.{stage_table}"
+
+    with NcpDB() as db:
+        # ── 원본 컬럼 확인 ──
+        df_cols = db.select(
+            f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+            f"WHERE TABLE_SCHEMA = '{source_db}' AND TABLE_NAME = '{common_table}'"
+        )
+        existing = set(df_cols['COLUMN_NAME'].tolist())
+
+        # ── SELECT 컬럼 조합 ──
+        select_cols = []
+        for col in _STAGE_COLUMNS:
+            if col in existing:
+                select_cols.append(col)
+            else:
+                logger.warning(f"  컬럼 '{col}'이 원본에 없어 NULL로 대체")
+                select_cols.append(f"NULL AS {col}")
+
+        select_str = ", ".join(select_cols)
+
+        # ── stage DB 스키마 생성 (없으면) ──
+        db.update(f"CREATE DATABASE IF NOT EXISTS {stage_db}")
+
+        # ── 기존 동일 이름 테이블 DROP → 재생성 ──
+        db.update(f"DROP TABLE IF EXISTS {dst}")
+
+        sql = (
+            f"CREATE TABLE {dst} AS "
+            f"SELECT {select_str} FROM {src} "
+            f"WHERE 왓섭_대분류_카테고리명 IS NOT NULL"
+        )
+        db.update(sql)
+
+        # ── 테이블 코멘트 추가 (언제, 어디서, 어떤 데이터인지 기록) ──
+        comment = (
+            f"매핑 테스트용 stage 테이블 | "
+            f"원본: {src} | "
+            f"생성일: {dt.now().strftime('%Y-%m-%d %H:%M')} | "
+            f"컬럼: {len(_STAGE_COLUMNS)}개 (매핑 필수 컬럼만)"
+        )
+        db.update(f"ALTER TABLE {dst} COMMENT = '{comment}'")
+
+        row_count = db.select(f"SELECT COUNT(*) AS cnt FROM {dst}")['cnt'].iloc[0]
+        logger.info(f"  Stage 테이블 생성 완료: {dst} ({row_count:,}건, {len(_STAGE_COLUMNS)}컬럼)")
+
+    return stage_table
+
+
+# ============================================================
 # Step 1: 마케팅신업종 카테고리 매핑 (부가정보)
 # ============================================================
 _MAPPING_SHEET_CANDIDATES = ('카테고리매핑_취합본_수정', '카테고리매핑_취합본')
@@ -161,7 +292,7 @@ def step_marketing(db: NcpDB, rule_file: str, common_table: str,
         logger.info(f"  변환 완료: {rule_file}")
 
     # worker 모듈 동적 import (한글 파일명)
-    worker_path = PROJECT_ROOT / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
+    worker_path = SRC_DIR / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
     worker = import_korean_module(worker_path)
 
     # 테이블 검증
@@ -266,7 +397,7 @@ def step_export(db: NcpDB, baseymd: str,
     logger.info("Step 3: TXT/Excel 전달 파일 생성")
 
     # txt 모듈 동적 import (한글 파일명)
-    txt_path = PROJECT_ROOT / "txt" / "KB전달데이터_구분자변환.py"
+    txt_path = SRC_DIR / "txt" / "KB전달데이터_구분자변환.py"
     txt_mod = import_korean_module(txt_path, register=False)
 
     # 공통/평가 TXT 병렬 내보내기 (각각 별도 DB 연결)
@@ -382,6 +513,14 @@ def run_pipeline(
             step_copy(db, common_table, review_table,
                       source_db, dest_db, common, review)
 
+        # Step 0 이후: 매핑 테스트용 stage 테이블 자동 생성
+        if 0 in steps and common:
+            stage_table = prepare_stage_table(
+                common_table=common_table,
+                source_db=dest_db,
+            )
+            logger.info(f"  사무직 담당자용 stage 테이블: merchant_stage.{stage_table}")
+
         # Step 0.5: 카테고리코드 검증 + 자동 수정 (Step 1 매핑 전에 실행)
         if 1 in steps and common and category_csv:
             cat_sr = step_validate_category(
@@ -463,7 +602,7 @@ def main():
         """,
     )
 
-    parser.add_argument("--baseymd", required=True, help="기준년월 (예: 202601)")
+    parser.add_argument("--baseymd", default=None, help="기준년월 (예: 202601)")
     parser.add_argument("--common-table", required=True,
                         help="부가정보 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)")
     parser.add_argument("--review-table", default=None,
@@ -490,11 +629,60 @@ def main():
                         help="부가정보만 처리")
     parser.add_argument("--review-only", action="store_true",
                         help="평가정보만 처리")
+    parser.add_argument("--prepare-stage", action="store_true",
+                        help="매핑 테스트용 경량 stage 테이블 생성 (merchant_store → merchant_stage)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="매핑 Dry-Run 테스트 (DB UPDATE 없이 매핑률만 확인)")
+    parser.add_argument("--dry-run-mode", choices=["full", "sample", "unmatched-only"],
+                        default="full",
+                        help="Dry-Run 테스트 모드 (기본: full)")
 
     args = parser.parse_args()
 
     common = not args.review_only
     review = not args.common_only
+
+    # Stage 테이블 준비
+    if args.prepare_stage:
+        logger.info("매핑 테스트용 Stage 테이블 생성 중...")
+        stage_table = prepare_stage_table(
+            common_table=args.common_table,
+            source_db=args.dest_db,
+        )
+        logger.info("=" * 60)
+        logger.info("Stage 테이블 준비 완료")
+        logger.info(f"  테이블명: merchant_stage.{stage_table}")
+        logger.info("")
+        logger.info("[사무직 담당자 안내]")
+        logger.info("  1) 첫 실행 (캐시 생성):")
+        logger.info(f'     mapping_test.py --rule-file "..." --common-table "{stage_table}" --dest-db merchant_stage')
+        logger.info("  2) 이후 반복 (캐시 사용):")
+        logger.info('     mapping_test.py --rule-file "..." --use-cache')
+        logger.info("=" * 60)
+        return
+
+    # Dry-Run 모드: 매핑 테스트만 실행
+    if args.dry_run:
+        if not args.rule_file:
+            parser.error("--dry-run 사용 시 --rule-file이 필요합니다.")
+        from mapping_test import run_mapping_test
+        try:
+            run_mapping_test(
+                rule_filepath=args.rule_file,
+                common_table=args.common_table,
+                dest_db=args.dest_db,
+                mode=args.dry_run_mode,
+                num_workers=args.workers,
+                chunk_size=args.chunk_size,
+            )
+        except Exception as e:
+            logger.error(f"Dry-Run 실패: {e}", exc_info=True)
+            sys.exit(1)
+        return
+
+    # 파이프라인 본 실행 시 --baseymd 필수
+    if not args.baseymd:
+        parser.error("파이프라인 실행에는 --baseymd가 필요합니다.")
 
     try:
         run_pipeline(

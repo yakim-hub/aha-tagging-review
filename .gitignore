@@ -29,6 +29,9 @@ reports/
 # History data (large TXT files)
 db_history/
 
+# Mapping test cache
+.cache/
+
 # Serena
 .serena/
 

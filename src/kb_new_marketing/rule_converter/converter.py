@@ -5,16 +5,19 @@
 parsers, lookup 모듈을 조합하여 변환을 수행합니다.
 """
 
+import logging
 from pathlib import Path
 
 import pandas as pd
 
+logger = logging.getLogger(__name__)
+
 from .lookup import build_code_lookup, resolve_kb_codes
 from .parsers import (
+    extract_codes,
     normalize_industry_codes,
     normalize_keywords,
     parse_category_levels,
-    parse_industry_codes,
 )
 
 # 카테고리매핑 시트 우선순위 (수정본 우선)
@@ -40,7 +43,8 @@ def _should_skip_row(src: pd.Series) -> bool:
 
 def _build_row(rule_id: int, src: pd.Series, code_info: dict) -> dict:
     """한 행의 데이터를 워커 호환 20컬럼 형식으로 변환합니다."""
-    inc_code, exc_code = parse_industry_codes(src.get('KB_수수료기반 가맹점코드'))
+    inc_code = extract_codes(src.get('포함 구업종'))
+    exc_code = extract_codes(src.get('제외 구업종'))
     ws_levels = parse_category_levels(src.get('왓섭_카테고리 분류 (최대 5단계)'))
 
     # 포함/제외 키워드 (2컬럼 직접 읽기)
@@ -54,8 +58,15 @@ def _build_row(rule_id: int, src: pd.Series, code_info: dict) -> dict:
         else None
     )
 
-    code_text = src.get('KB_수수료기반 가맹점코드')
-    code_note = str(code_text) if not pd.isna(code_text) else None
+    # 구업종 룰 참고용: 포함/제외 원문 합산
+    inc_raw = src.get('포함 구업종')
+    exc_raw = src.get('제외 구업종')
+    parts = []
+    if not pd.isna(inc_raw) and str(inc_raw).strip():
+        parts.append(str(inc_raw).strip())
+    if not pd.isna(exc_raw) and str(exc_raw).strip():
+        parts.append('[제외] ' + str(exc_raw).strip())
+    code_note = ' / '.join(parts) if parts else None
 
     bigo_col = '비고\n(2025.10.21 이하늘 추가)'
     bigo_val = src.get(bigo_col)
@@ -95,7 +106,7 @@ def _load_input(input_path: Path) -> tuple[pd.DataFrame, dict[str, dict]]:
 
     if suffix == '.csv':
         df = pd.read_csv(input_path)
-        print(f'입력 형식: CSV')
+        logger.debug('입력 형식: CSV')
         return df, {}
 
     # xlsx
@@ -111,12 +122,12 @@ def _load_input(input_path: Path) -> tuple[pd.DataFrame, dict[str, dict]]:
             f"필요한 시트: {_SHEET_CANDIDATES}"
         )
     df = pd.read_excel(xls, sheet_name=sheet_name)
-    print(f'사용 시트: {sheet_name}')
+    logger.debug(f'사용 시트: {sheet_name}')
     code_lookup = build_code_lookup(xls)
     if code_lookup:
-        print(f'코드 룩업: {len(code_lookup)}건 (마케팅신업종 시트)')
+        logger.debug(f'코드 룩업: {len(code_lookup)}건 (마케팅신업종 시트)')
     else:
-        print('코드 룩업: 마케팅신업종 시트 없음 (코드 None)')
+        logger.debug('코드 룩업: 마케팅신업종 시트 없음 (코드 None)')
     return df, code_lookup
 
 
@@ -159,9 +170,9 @@ def convert(input_path: str, output_path: str | None = None) -> str:
         rows.append(_build_row(rule_seq, src, code_info))
 
     if warnings:
-        print(f'\n=== 변환 경고 ({len(warnings)}건) ===')
+        logger.warning(f'변환 경고 ({len(warnings)}건):')
         for w in warnings:
-            print(f'  {w}')
+            logger.warning(f'  {w}')
 
     df_out = pd.DataFrame(rows)
 
@@ -171,9 +182,6 @@ def convert(input_path: str, output_path: str | None = None) -> str:
 
     df_out.to_excel(str(output_path), index=False, sheet_name='마케팅신업종룰')
 
-    print(f'\n=== 변환 완료 ===')
-    print(f'입력: {input_path.name} ({len(df)}행)')
-    print(f'출력: {output_path.name} ({len(df_out)}행)')
-    print(f'컬럼: {list(df_out.columns)}')
+    logger.debug(f'변환 완료: {input_path.name} ({len(df)}행) → {output_path.name} ({len(df_out)}행)')
 
     return str(output_path)

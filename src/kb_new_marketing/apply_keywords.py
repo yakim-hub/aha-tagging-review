@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 
-BASE_DIR = Path(__file__).resolve().parent.parent / 'input'
+BASE_DIR = Path(__file__).resolve().parent.parent.parent / 'input'
 
 OLD_FILE = BASE_DIR / '[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑로직 20260122.xlsx'
 NEW_FILE = BASE_DIR / '[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260213(최종본).xlsx'
