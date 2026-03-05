@@ -8,26 +8,11 @@ merchant_stage의 고정 테이블에서 가맹점 데이터를 로드하고
 DB UPDATE는 수행하지 않습니다 (read-only).
 
 사용법:
-    # 첫 실행 — DB에서 가맹점 로드 + 캐시 저장
-    python mapping_test.py \\
-        --rule-file "input/[왓섭] KB 마케팅신업종 - 왓섭 카테고리 매핑문서 20260224_converted.xlsx" \\
-        --common-table "kb_왓섭_공통정보_2월전달용"
+    # 인자 없이 실행 (자동 탐지)
+    python mapping_test.py
 
-    # 이후 반복 — 캐시 사용 (DB 접속 불필요)
-    python mapping_test.py \\
-        --rule-file "input/..._converted.xlsx" \\
-        --use-cache
-
-    # 빠른 샘플 테스트 (수초)
-    python mapping_test.py \\
-        --rule-file "input/..._converted.xlsx" \\
-        --use-cache --mode sample
-
-    # 미매칭건만 재테스트
-    python mapping_test.py \\
-        --rule-file "input/..._converted.xlsx" \\
-        --common-table "kb_왓섭_공통정보_2월전달용" \\
-        --mode unmatched-only
+    # 샘플 모드 (빠른 테스트)
+    python mapping_test.py --mode sample
 """
 
 import argparse
@@ -44,7 +29,7 @@ from sqlalchemy import text
 from tqdm import tqdm
 
 # 프로젝트 루트 / 소스 디렉토리 설정
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent
 SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -265,7 +250,6 @@ def load_merchants_from_db(common_table, dest_db="merchant_stage", save_cache=Tr
         except Exception:
             logger.debug("원본 테이블 건수 조회 실패 (무시)", exc_info=True)
 
-    excluded = original_count - len(df_merchants) if original_count else None
     print(f"      DB에서 새로 불러옴 (가맹점 {len(df_merchants):,}건)")
     df_merchants.attrs['original_count'] = original_count
 
