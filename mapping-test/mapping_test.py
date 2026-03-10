@@ -665,7 +665,8 @@ def print_test_summary(result):
         print(f"  [리포트 위치]")
         print(f"  reports/{report_name}")
         print(f"  리포트의 '해결가이드' 컬럼을 참고하여 엑셀을 수정한 뒤,")
-        print(f"  다시 ./test.sh 를 실행해 주세요.")
+        run_cmd = "test.bat" if sys.platform == "win32" else "./test.sh"
+        print(f"  다시 {run_cmd} 를 실행해 주세요.")
 
     print()
     print("=" * W)
