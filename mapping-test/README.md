@@ -129,21 +129,20 @@ uv run python mapping_test.py --mode sample
 ## 프로젝트 구조
 
 ```
-aha-mapping-test/
-├── test.sh              # 매핑 테스트 실행 (이것만 실행하면 됨)
-├── mapping_test.py      # 매핑 Dry-Run 테스트
-├── .env                 # DB 접속 정보 (직접 생성)
+aha-post-processing/          # 프로젝트 루트
+├── test.bat                  # 매핑 테스트 실행 — Windows (더블클릭)
+├── test.sh                   # 매핑 테스트 실행 — Mac/Linux
+├── .env                      # DB 접속 정보 (직접 생성)
+├── src/                      # 소스 코드
+├── input/                    # 매핑 엑셀 (여기서 수정)
+├── .cache/                   # 가맹점 데이터 캐시 (자동 생성)
+├── reports/                  # 리포트 출력 (자동 생성)
 │
-├── src/                 # 소스 코드 (aha-post-processing에서 복사)
-│   ├── db_utils.py      # DB 연결
-│   ├── helpers.py       # 공용 유틸리티
-│   └── kb_new_marketing/  # 매핑 엔진
-│
-├── input/               # 입력 파일
-│   └── [왓섭] KB 마케팅신업종 - ... 매핑문서.xlsx
-│
-├── .cache/              # 가맹점 데이터 캐시 (자동 생성)
-└── reports/             # 리포트 출력 (자동 생성)
+└── mapping-test/             # 매핑 테스트 모듈
+    ├── test.bat              #   Windows용 실행 스크립트
+    ├── test.sh               #   Mac/Linux용 실행 스크립트
+    ├── mapping_test.py       #   매핑 Dry-Run 테스트
+    └── README.md             #   이 문서
 ```
 
 ---
