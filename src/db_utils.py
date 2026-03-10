@@ -21,11 +21,13 @@ import pandas as pd
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 
+from schemas import DB
+
 # .env 로드
 load_dotenv()
 
 
-def _build_ncp_engine(database: str = "merchant_warehouse"):
+def _build_ncp_engine(database: str = DB.WAREHOUSE):
     """NCP MySQL 엔진 생성"""
     cfg = {
         "host": os.getenv("NCP_HOST"),
@@ -49,7 +51,7 @@ class NcpDB:
     기존 DBConfig 인터페이스(execute, select, update, _engine) 호환.
     """
 
-    def __init__(self, database: str = "merchant_warehouse"):
+    def __init__(self, database: str = DB.WAREHOUSE):
         self._database = database
         self._engine = None
 

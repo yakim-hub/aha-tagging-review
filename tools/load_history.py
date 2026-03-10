@@ -1,13 +1,19 @@
 """
-db_history/ 납품 TXT/dat 파일 → merchant_store 이력 테이블 적재
+db_history/ 납품 TXT/dat 파일 → merchant_stage 이력 테이블 적재
 
 각 기간별 개별 테이블 생성 (dat 파일 명명 규칙 동일):
-  - 부가정보: DAA_M_TMDAAUH02_WASB_001_{baseymd}
-  - 평가정보: DAA_M_TMDAAUH01_WASB_001_{baseymd}
+  - 부가정보: {common_table_template}_{baseymd}
+  - 평가정보: {review_table_template}_{baseymd}
+
+카드사별 설정(CardIssuerConfig)으로 테이블명/파일 패턴을 관리.
+현재 지원: KB국민카드 (기본값)
 
 Usage:
-    # 전체 기간 로딩
+    # 전체 기간 로딩 (KB 기본)
     uv run python load_history.py --all
+
+    # 특정 카드사 지정
+    uv run python load_history.py --all --issuer kb
 
     # 특정 기간만
     uv run python load_history.py --period 20260126
@@ -25,6 +31,7 @@ import os
 import sys
 import time
 import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +41,7 @@ if str(SRC_DIR) not in sys.path:
 
 from db_utils import NcpDB
 from helpers import run_parallel
+from schemas import DB
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,7 +49,49 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DEST_DB = "merchant_store"
+DEST_DB = DB.STORE
+
+
+# ============================================================
+# 카드사별 설정 (테이블명 템플릿, dat 파일 패턴, 기간 설정)
+# ============================================================
+
+@dataclass(frozen=True)
+class CardIssuerConfig:
+    """카드사별 테이블명/파일 패턴 설정.
+
+    Attributes:
+        name: 카드사 식별자 (예: "kb")
+        label: 표시용 카드사명 (예: "KB국민카드")
+        common_table_template: 부가정보 테이블명 템플릿 ({baseymd} 플레이스홀더)
+        review_table_template: 평가정보 테이블명 템플릿 ({baseymd} 플레이스홀더)
+        common_dat_template: 부가정보 dat 파일명 템플릿 ({baseymd} 플레이스홀더)
+        review_dat_template: 평가정보 dat 파일명 템플릿 ({baseymd} 플레이스홀더)
+        period_config: 기간별 설정 dict (키: 기간명, 값: baseymd/패턴/컬럼 등)
+    """
+    name: str
+    label: str
+    common_table_template: str
+    review_table_template: str
+    common_dat_template: str
+    review_dat_template: str
+    period_config: dict = field(default_factory=dict)
+
+    def common_table_name(self, baseymd: str) -> str:
+        """부가정보 이력 테이블명."""
+        return self.common_table_template.format(baseymd=baseymd)
+
+    def review_table_name(self, baseymd: str) -> str:
+        """평가정보 이력 테이블명."""
+        return self.review_table_template.format(baseymd=baseymd)
+
+    def common_dat_filename(self, baseymd: str) -> str:
+        """부가정보 dat 파일명."""
+        return self.common_dat_template.format(baseymd=baseymd)
+
+    def review_dat_filename(self, baseymd: str) -> str:
+        """평가정보 dat 파일명."""
+        return self.review_dat_template.format(baseymd=baseymd)
 
 
 def _find_files(directory: Path, pattern: str) -> list[Path]:
@@ -118,13 +168,13 @@ REVIEW_COLUMNS_6 = [c for c in REVIEW_COLUMNS
                     if c not in ("폐업여부", "왓섭KB가맹점매핑정확도등급")]
 
 # ============================================================
-# 기간별 설정
+# 기간별 설정 (KB국민카드)
 # ============================================================
 
 # [왓섭]은 리터럴이므로 glob에서 [를 \[로 이스케이프
 _WS = "[[]왓섭]"  # glob 패턴에서 리터럴 [ 매칭
 
-PERIOD_CONFIG = {
+_KB_PERIOD_CONFIG = {
     "20251030": {
         "baseymd": "202509",
         "common_pattern": f"{_WS} KB국민카드_가맹점풍성화_공통정보_20251030_part*.txt",
@@ -149,19 +199,75 @@ PERIOD_CONFIG = {
     },
 }
 
+# ============================================================
+# 카드사 설정 레지스트리
+# ============================================================
+
+KB_CONFIG = CardIssuerConfig(
+    name="kb",
+    label="KB국민카드",
+    common_table_template="DAA_M_TMDAAUH02_WASB_001_{baseymd}",
+    review_table_template="DAA_M_TMDAAUH01_WASB_001_{baseymd}",
+    common_dat_template="DAA_M_TMDAAUH02_WASB_001_{baseymd}.dat",
+    review_dat_template="DAA_M_TMDAAUH01_WASB_001_{baseymd}.dat",
+    period_config=_KB_PERIOD_CONFIG,
+)
+
+# 카드사 레지스트리 — 새 카드사 추가 시 여기에 등록
+ISSUER_REGISTRY: dict[str, CardIssuerConfig] = {
+    "kb": KB_CONFIG,
+}
+
+DEFAULT_ISSUER = KB_CONFIG
+
+
+def get_issuer_config(issuer_name: str) -> CardIssuerConfig:
+    """카드사 식별자로 설정을 조회한다.
+
+    Args:
+        issuer_name: 카드사 식별자 (예: "kb")
+
+    Returns:
+        CardIssuerConfig 인스턴스
+
+    Raises:
+        ValueError: 등록되지 않은 카드사
+    """
+    key = issuer_name.lower()
+    if key not in ISSUER_REGISTRY:
+        available = ", ".join(sorted(ISSUER_REGISTRY.keys()))
+        raise ValueError(f"알 수 없는 카드사: {issuer_name!r} (사용 가능: {available})")
+    return ISSUER_REGISTRY[key]
+
 
 # ============================================================
-# 테이블명 헬퍼
+# 테이블명 헬퍼 (하위 호환용 — 기본 KB 카드사)
 # ============================================================
 
-def common_table_name(baseymd: str) -> str:
-    """부가정보 이력 테이블명 (dat 파일명과 동일)."""
-    return f"DAA_M_TMDAAUH02_WASB_001_{baseymd}"
+# 하위 호환: PERIOD_CONFIG는 KB 기본값을 가리킨다
+PERIOD_CONFIG = _KB_PERIOD_CONFIG
 
 
-def review_table_name(baseymd: str) -> str:
-    """평가정보 이력 테이블명 (dat 파일명과 동일)."""
-    return f"DAA_M_TMDAAUH01_WASB_001_{baseymd}"
+def common_table_name(baseymd: str, issuer: CardIssuerConfig = None) -> str:
+    """부가정보 이력 테이블명 (dat 파일명과 동일).
+
+    Args:
+        baseymd: 기준년월
+        issuer: 카드사 설정 (기본: KB국민카드)
+    """
+    cfg = issuer or DEFAULT_ISSUER
+    return cfg.common_table_name(baseymd)
+
+
+def review_table_name(baseymd: str, issuer: CardIssuerConfig = None) -> str:
+    """평가정보 이력 테이블명 (dat 파일명과 동일).
+
+    Args:
+        baseymd: 기준년월
+        issuer: 카드사 설정 (기본: KB국민카드)
+    """
+    cfg = issuer or DEFAULT_ISSUER
+    return cfg.review_table_name(baseymd)
 
 
 # ============================================================
@@ -190,15 +296,17 @@ CREATE TABLE IF NOT EXISTS {table_fqn} (
 """
 
 
-def _common_ddl(baseymd: str, columns: list[str] | None = None) -> str:
+def _common_ddl(baseymd: str, columns: list[str] | None = None,
+                issuer: CardIssuerConfig = None) -> str:
     """부가정보 이력 테이블 DDL."""
-    tbl = f"{DEST_DB}.{common_table_name(baseymd)}"
+    tbl = f"{DEST_DB}.{common_table_name(baseymd, issuer)}"
     return _build_ddl(tbl, columns or COMMON_COLUMNS)
 
 
-def _review_ddl(baseymd: str, columns: list[str] | None = None) -> str:
+def _review_ddl(baseymd: str, columns: list[str] | None = None,
+                issuer: CardIssuerConfig = None) -> str:
     """평가정보 이력 테이블 DDL."""
-    tbl = f"{DEST_DB}.{review_table_name(baseymd)}"
+    tbl = f"{DEST_DB}.{review_table_name(baseymd, issuer)}"
     return _build_ddl(tbl, columns or REVIEW_COLUMNS)
 
 
@@ -305,14 +413,15 @@ def load_data_type(engine, period_dir: Path, file_pattern: str,
 # ============================================================
 
 def _load_common_with_own_db(period_dir: Path, cfg: dict,
-                              chunk_size: int, batch_size: int) -> int:
+                              chunk_size: int, batch_size: int,
+                              issuer: CardIssuerConfig = None) -> int:
     """부가정보 로딩 (별도 NcpDB 연결)."""
     baseymd = cfg["baseymd"]
     columns = cfg.get("common_columns", COMMON_COLUMNS)
-    tbl = f"{DEST_DB}.{common_table_name(baseymd)}"
+    tbl = f"{DEST_DB}.{common_table_name(baseymd, issuer)}"
 
     with NcpDB() as db:
-        db.update(_common_ddl(baseymd, columns))
+        db.update(_common_ddl(baseymd, columns, issuer))
         db.update(f"TRUNCATE TABLE {tbl}")
         return load_data_type(
             db.engine, period_dir, cfg["common_pattern"],
@@ -322,14 +431,15 @@ def _load_common_with_own_db(period_dir: Path, cfg: dict,
 
 
 def _load_review_with_own_db(period_dir: Path, cfg: dict,
-                              chunk_size: int, batch_size: int) -> int:
+                              chunk_size: int, batch_size: int,
+                              issuer: CardIssuerConfig = None) -> int:
     """평가정보 로딩 (별도 NcpDB 연결)."""
     baseymd = cfg["baseymd"]
     columns = cfg.get("review_columns", REVIEW_COLUMNS)
-    tbl = f"{DEST_DB}.{review_table_name(baseymd)}"
+    tbl = f"{DEST_DB}.{review_table_name(baseymd, issuer)}"
 
     with NcpDB() as db:
-        db.update(_review_ddl(baseymd, columns))
+        db.update(_review_ddl(baseymd, columns, issuer))
         db.update(f"TRUNCATE TABLE {tbl}")
         return load_data_type(
             db.engine, period_dir, cfg["review_pattern"],
@@ -341,37 +451,57 @@ def _load_review_with_own_db(period_dir: Path, cfg: dict,
 def load_period(period_name: str, history_dir: Path,
                 load_common: bool = True, load_review: bool = True,
                 chunk_size: int = 50_000, batch_size: int = 50_000,
-                dry_run: bool = False) -> dict:
-    """한 기간의 부가정보/평가정보를 병렬로 적재."""
-    if period_name not in PERIOD_CONFIG:
-        raise ValueError(f"알 수 없는 기간: {period_name} "
-                         f"(사용 가능: {list(PERIOD_CONFIG.keys())})")
+                dry_run: bool = False,
+                issuer: CardIssuerConfig = None) -> dict:
+    """한 기간의 부가정보/평가정보를 병렬로 적재.
 
-    cfg = PERIOD_CONFIG[period_name]
+    Args:
+        period_name: 기간 폴더명 (예: "20260225")
+        history_dir: db_history 디렉토리 경로
+        load_common: 부가정보 적재 여부
+        load_review: 평가정보 적재 여부
+        chunk_size: 파일 읽기 청크 크기
+        batch_size: DB INSERT 배치 크기
+        dry_run: 적재 없이 대상 확인만
+        issuer: 카드사 설정 (기본: KB국민카드)
+    """
+    cfg_issuer = issuer or DEFAULT_ISSUER
+    period_cfg = cfg_issuer.period_config
+
+    if period_name not in period_cfg:
+        raise ValueError(f"알 수 없는 기간: {period_name} "
+                         f"(카드사: {cfg_issuer.label}, "
+                         f"사용 가능: {list(period_cfg.keys())})")
+
+    cfg = period_cfg[period_name]
     baseymd = cfg["baseymd"]
     period_dir = history_dir / period_name
 
     if not period_dir.exists():
         raise FileNotFoundError(f"디렉토리 없음: {period_dir}")
 
-    logger.info(f"기간 {period_name} (기준년월: {baseymd}) 적재 시작")
+    logger.info(f"[{cfg_issuer.label}] 기간 {period_name} (기준년월: {baseymd}) 적재 시작")
 
     if dry_run:
         if load_common:
             files = _find_files(period_dir, cfg["common_pattern"])
             logger.info(f"  [DRY-RUN] 부가정보: {len(files)}개 파일 → "
-                        f"{DEST_DB}.{common_table_name(baseymd)}")
+                        f"{DEST_DB}.{common_table_name(baseymd, cfg_issuer)}")
         if load_review:
             files = _find_files(period_dir, cfg["review_pattern"])
             logger.info(f"  [DRY-RUN] 평가정보: {len(files)}개 파일 → "
-                        f"{DEST_DB}.{review_table_name(baseymd)}")
+                        f"{DEST_DB}.{review_table_name(baseymd, cfg_issuer)}")
         return {"common": 0, "review": 0}
 
     tasks = {}
     if load_common:
-        tasks["common"] = (_load_common_with_own_db, (period_dir, cfg, chunk_size, batch_size))
+        tasks["common"] = (_load_common_with_own_db,
+                           (period_dir, cfg, chunk_size, batch_size),
+                           {"issuer": cfg_issuer})
     if load_review:
-        tasks["review"] = (_load_review_with_own_db, (period_dir, cfg, chunk_size, batch_size))
+        tasks["review"] = (_load_review_with_own_db,
+                           (period_dir, cfg, chunk_size, batch_size),
+                           {"issuer": cfg_issuer})
 
     def _on_done(label, rows):
         data_label = "부가정보" if label == "common" else "평가정보"
@@ -388,7 +518,8 @@ def load_from_dat_files(baseymd: str, output_dir: str,
                         load_common: bool = True,
                         load_review: bool = True,
                         chunk_size: int = 50_000,
-                        batch_size: int = 50_000) -> dict:
+                        batch_size: int = 50_000,
+                        issuer: CardIssuerConfig = None) -> dict:
     """
     pipeline Step 3에서 생성된 dat 파일을 이력 테이블에 적재.
 
@@ -397,22 +528,30 @@ def load_from_dat_files(baseymd: str, output_dir: str,
         output_dir: dat 파일이 있는 디렉토리 (예: ./output/KB국민카드)
         load_common: 부가정보 적재 여부
         load_review: 평가정보 적재 여부
+        chunk_size: 파일 읽기 청크 크기
+        batch_size: DB INSERT 배치 크기
+        issuer: 카드사 설정 (기본: KB국민카드)
     """
+    cfg_issuer = issuer or DEFAULT_ISSUER
     out = Path(output_dir)
 
-    common_dat = out / f"DAA_M_TMDAAUH02_WASB_001_{baseymd}.dat"
-    review_dat = out / f"DAA_M_TMDAAUH01_WASB_001_{baseymd}.dat"
+    common_dat = out / cfg_issuer.common_dat_filename(baseymd)
+    review_dat = out / cfg_issuer.review_dat_filename(baseymd)
 
     tasks = {}
     if load_common and common_dat.exists():
         cfg = {"baseymd": baseymd, "common_pattern": common_dat.name}
-        tasks["common"] = (_load_common_with_own_db, (out, cfg, chunk_size, batch_size))
+        tasks["common"] = (_load_common_with_own_db,
+                           (out, cfg, chunk_size, batch_size),
+                           {"issuer": cfg_issuer})
     elif load_common:
         logger.warning(f"부가정보 dat 파일 없음: {common_dat}")
 
     if load_review and review_dat.exists():
         cfg = {"baseymd": baseymd, "review_pattern": review_dat.name}
-        tasks["review"] = (_load_review_with_own_db, (out, cfg, chunk_size, batch_size))
+        tasks["review"] = (_load_review_with_own_db,
+                           (out, cfg, chunk_size, batch_size),
+                           {"issuer": cfg_issuer})
     elif load_review:
         logger.warning(f"평가정보 dat 파일 없음: {review_dat}")
 
@@ -429,7 +568,7 @@ def load_from_dat_files(baseymd: str, output_dir: str,
 
 def main():
     parser = argparse.ArgumentParser(
-        description="db_history/ 납품 파일 → merchant_store 이력 테이블 적재",
+        description="db_history/ 납품 파일 → merchant_stage 이력 테이블 적재",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 예시:
@@ -466,18 +605,23 @@ def main():
     parser.add_argument("--history-dir", type=str,
                         default=str(PROJECT_ROOT / "db_history"),
                         help="db_history 디렉토리 경로")
+    parser.add_argument("--issuer", type=str, default="kb",
+                        help=f"카드사 식별자 (기본: kb, "
+                             f"사용 가능: {', '.join(ISSUER_REGISTRY.keys())})")
 
     args = parser.parse_args()
 
     load_common = not args.review_only
     load_review = not args.common_only
     history_dir = Path(args.history_dir)
+    issuer_cfg = get_issuer_config(args.issuer)
 
-    periods = list(PERIOD_CONFIG.keys()) if args.all else [args.period]
+    periods = list(issuer_cfg.period_config.keys()) if args.all else [args.period]
 
     total_start = time.time()
     logger.info("=" * 60)
-    logger.info("이력 테이블 적재 시작")
+    logger.info(f"이력 테이블 적재 시작 [{issuer_cfg.label}]")
+    logger.info(f"  카드사: {issuer_cfg.label} ({issuer_cfg.name})")
     logger.info(f"  대상 기간: {periods}")
     logger.info(f"  부가정보: {'O' if load_common else 'X'}")
     logger.info(f"  평가정보: {'O' if load_review else 'X'}")
@@ -494,6 +638,7 @@ def main():
                 chunk_size=args.chunk_size,
                 batch_size=args.batch_size,
                 dry_run=args.dry_run,
+                issuer=issuer_cfg,
             )
             elapsed = time.time() - t
             logger.info(f"기간 {period} 완료 ({elapsed:.1f}s) — {result}")

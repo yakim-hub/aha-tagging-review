@@ -108,6 +108,7 @@ if _current_dir not in sys.path:
 
 from db_utils import NcpDB
 from helpers import parse_table_ref
+from schemas import DB, TableNames
 
 
 # ============================================================
@@ -462,13 +463,13 @@ def load_and_process_rules(filepath, engine):
     # 오늘 날짜를 YYYYMMDD 형식으로
     today_str = datetime.now().strftime('%Y%m%d')
     # 테이블명 생성 (예: category_rule_KB마케팅신업종_20260126)
-    table_name = f'category_rule_KB마케팅신업종_{today_str}'
-    rule_table_full = f'merchant_stage.{table_name}'
+    table_name = f'{TableNames.RULE_TABLE_PREFIX}_{today_str}'
+    rule_table_full = f'{DB.STAGE}.{table_name}'
 
     try:
         logger.info(f"필터링된 룰을 DB 테이블 '{rule_table_full}'에 업데이트합니다...")
         with engine.connect() as conn:
-            df_rules.to_sql(table_name, con=conn, schema='merchant_stage',
+            df_rules.to_sql(table_name, con=conn, schema=DB.STAGE,
                             if_exists='replace', index=False)
             conn.commit()
         logger.info(f"DB 룰 테이블 '{rule_table_full}' 총 {len(df_rules)}건 룰 업데이트 완료.")
@@ -2212,11 +2213,11 @@ def update_database_in_batches(mappings, pk_column_name, target_table, batch_siz
 
     with engine.begin() as conn:
         # DDL: 임시 테이블 생성 (PK 포함)
-        conn.execute(text("""
-            DROP TABLE IF EXISTS merchant_stage.temp_rule_updates
+        conn.execute(text(f"""
+            DROP TABLE IF EXISTS {DB.STAGE}.{TableNames.TEMP_RULE_UPDATES}
         """))
-        conn.execute(text("""
-            CREATE TABLE merchant_stage.temp_rule_updates (
+        conn.execute(text(f"""
+            CREATE TABLE {DB.STAGE}.{TableNames.TEMP_RULE_UPDATES} (
                 pk VARCHAR(255) NOT NULL,
                 대분류 VARCHAR(255),
                 중분류 VARCHAR(255),
@@ -2228,8 +2229,8 @@ def update_database_in_batches(mappings, pk_column_name, target_table, batch_siz
         """))
 
     # executemany로 배치 INSERT (단일 커넥션 + batch_size=50000)
-    insert_stmt = text("""
-        INSERT INTO merchant_stage.temp_rule_updates (pk, 대분류, 중분류, 세분류, 세세분류, 세세코드)
+    insert_stmt = text(f"""
+        INSERT INTO {DB.STAGE}.{TableNames.TEMP_RULE_UPDATES} (pk, 대분류, 중분류, 세분류, 세세분류, 세세코드)
         VALUES (:pk, :cat1, :cat2, :cat3, :cat4, :cat5)
     """)
     insert_batch_size = 50000
@@ -2250,7 +2251,7 @@ def update_database_in_batches(mappings, pk_column_name, target_table, batch_siz
     # --------------------------------------------------------
     update_join_stmt = text(f"""
         UPDATE {target_table} AS m
-        JOIN merchant_stage.temp_rule_updates AS tmp
+        JOIN {DB.STAGE}.{TableNames.TEMP_RULE_UPDATES} AS tmp
             ON m.{pk_column_name} = tmp.pk
         SET
             m.마케팅신업종대분류구분명 = tmp.대분류,
@@ -2535,7 +2536,7 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
     # Step 6: 임시 테이블 정리 및 완료
     # ========================================================
     with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS merchant_stage.temp_rule_updates"))
+        conn.execute(text(f"DROP TABLE IF EXISTS {DB.STAGE}.{TableNames.TEMP_RULE_UPDATES}"))
         conn.execute(text(f"DROP TABLE IF EXISTS {rule_table}"))
     logger.info(f"임시 테이블 정리 완료: temp_rule_updates, {rule_table}")
 

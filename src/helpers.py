@@ -37,7 +37,7 @@ def parse_table_ref(table: str) -> tuple:
     """'schema.table' → (schema, table). 스키마 없으면 (None, table).
 
     Args:
-        table: 테이블 참조 문자열 ('merchant_store.kb_왓섭_공통정보_temp' 등)
+        table: 테이블 참조 문자열 ('merchant_stage.kb_왓섭_공통정보_temp' 등)
 
     Returns:
         (schema, table_name) 튜플

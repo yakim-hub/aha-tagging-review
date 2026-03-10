@@ -2,19 +2,19 @@
 KB 왓섭 마트 데이터 파이프라인
 ==============================
 6단계 순차 실행:
-  Step 0:   copy              → merchant_mart 원본 테이블을 merchant_store로 복사
+  Step 0:   copy              → merchant_mart 원본 테이블을 merchant_stage로 복사
   Step 0.5: category_validate → 카테고리코드 검증 (DB 수정 없음, 리포트만)
   Step 1:   kb_new_marketing  → 마케팅신업종 카테고리 매핑 (부가정보)
   Step 2:   max_byte          → 바이트 검증 / 한글 정규화 / 데이터 품질 정제
              2-a: 부가정보 후처리
              2-b: 평가정보 후처리
   Step 3:   txt               → TXT/Excel 전달 파일 생성
-  Step 4:   history           → 이력 테이블 적재 (dat → merchant_store 개별 테이블)
+  Step 4:   history           → 이력 테이블 적재 (dat → merchant_stage 개별 테이블)
 
 카테고리 검증(Step 0.5)은 매핑(Step 1) 전에 실행.
 불일치가 있으면 경고 후 사용자 확인을 거쳐 매핑 진행.
 
-원본(merchant_mart)은 읽기 전용, 모든 쓰기는 merchant_store 대상.
+원본(merchant_mart)은 읽기 전용, 모든 쓰기는 merchant_stage 대상.
 
 Usage:
     # 전체 파이프라인 (복사 → 변환 → 매핑 → 후처리 → 내보내기)
@@ -47,6 +47,7 @@ import pandas as pd
 from config import step
 from helpers import import_korean_module, run_parallel
 from db_utils import NcpDB
+from schemas import DB, TableNames
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,10 +56,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# DB 스키마 기본값
-SOURCE_DB = "merchant_mart"
-DEST_DB = "merchant_store"
-STAGE_DB = "merchant_stage"
+# DB 스키마 기본값 (schemas.py의 DB 클래스에서 관리)
+SOURCE_DB = DB.MART
+DEST_DB = DB.STAGE
+STAGE_DB = DB.STAGE
 
 
 # ============================================================
@@ -83,7 +84,7 @@ def _export_with_own_db(export_fn, baseymd, output_dir, **kwargs):
 
 
 # ============================================================
-# Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)
+# Step 0: 원본 테이블 복사 (merchant_mart → merchant_stage)
 # ============================================================
 def step_copy_tables(db: NcpDB, table_name: str,
                      source_db: str = SOURCE_DB,
@@ -120,8 +121,8 @@ def step_copy_tables(db: NcpDB, table_name: str,
 def step_copy(db: NcpDB, common_table: str, review_table: str | None,
               source_db: str = SOURCE_DB, dest_db: str = DEST_DB,
               common: bool = True, review: bool = True) -> None:
-    """Step 0: merchant_mart → merchant_store 테이블 복사 (병렬)"""
-    logger.info("Step 0: 원본 테이블 복사 (merchant_mart → merchant_store)")
+    """Step 0: merchant_mart → merchant_stage 테이블 복사 (병렬)"""
+    logger.info("Step 0: 원본 테이블 복사 (merchant_mart → merchant_stage)")
 
     tasks = {}
     if common:
@@ -137,7 +138,7 @@ def step_copy(db: NcpDB, common_table: str, review_table: str | None,
 #
 # 목적:
 #   사무직 담당자가 매핑 Dry-Run 테스트 시 바라보는 전용 테이블.
-#   merchant_store의 공통정보 테이블(31+ 컬럼)에서 매핑에 필요한
+#   merchant_stage의 공통정보 테이블(31+ 컬럼)에서 매핑에 필요한
 #   14개 컬럼만 추출하여 merchant_stage에 경량 테이블로 생성합니다.
 #
 # 사용 시점:
@@ -190,7 +191,7 @@ def prepare_stage_table(
 ) -> str:
     """매핑 테스트용 경량 stage 테이블을 생성합니다.
 
-    merchant_store의 공통정보 테이블에서 매핑에 필요한 14개 컬럼만 추출하여
+    merchant_stage의 공통정보 테이블에서 매핑에 필요한 14개 컬럼만 추출하여
     merchant_stage에 타임스탬프 테이블명으로 생성합니다.
 
     테이블명 형식: 마케팅신업종_매핑_테스트_테이블_{YYYYMMDD_HHMMSS}
@@ -201,7 +202,7 @@ def prepare_stage_table(
 
     Args:
         common_table: 원본 테이블명 (스키마 제외, 예: kb_왓섭_공통정보_2월전달용)
-        source_db: 원본 DB 스키마 (기본: merchant_store)
+        source_db: 원본 DB 스키마 (기본: merchant_stage)
         stage_db: stage DB 스키마 (기본: merchant_stage)
 
     Returns:
@@ -392,7 +393,8 @@ def step_export(db: NcpDB, baseymd: str,
                 review_table: str | None = None,
                 output_dir: str = "./output/KB국민카드",
                 common: bool = True, review: bool = True,
-                export_split: bool = True, export_excel: bool = False) -> None:
+                export_split: bool = True, export_excel: bool = False,
+                use_shared_db: bool = False) -> None:
     """txt 모듈로 부가정보/평가정보 TXT 내보내기 (dest DB 테이블 대상)"""
     logger.info("Step 3: TXT/Excel 전달 파일 생성")
 
@@ -400,46 +402,71 @@ def step_export(db: NcpDB, baseymd: str,
     txt_path = SRC_DIR / "txt" / "KB전달데이터_구분자변환.py"
     txt_mod = import_korean_module(txt_path, register=False)
 
-    # 공통/평가 TXT 병렬 내보내기 (각각 별도 DB 연결)
     export_kwargs = dict(
         export_single=True,
         export_split_txt_flag=export_split,
         export_excel=export_excel,
     )
-    tasks = {}
-    if common and common_table:
-        logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
-        tasks["부가정보"] = (
-            _export_with_own_db,
-            (txt_mod.process_common_data, baseymd, output_dir),
-            dict(table=common_table, **export_kwargs),
-        )
-    if review and review_table:
-        logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
-        tasks["평가정보"] = (
-            _export_with_own_db,
-            (txt_mod.process_review_data, baseymd, output_dir),
-            dict(table=review_table, **export_kwargs),
-        )
-    run_parallel(tasks, on_complete=lambda lbl, _: logger.info(f"  {lbl} TXT 완료"))
+
+    if use_shared_db:
+        # 파일 모드: 공유 DB 인스턴스로 순차 실행
+        if common and common_table:
+            logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
+            txt_mod.process_common_data(db, baseymd, output_dir,
+                                        table=common_table, **export_kwargs)
+            logger.info("  부가정보 TXT 완료")
+        if review and review_table:
+            logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
+            txt_mod.process_review_data(db, baseymd, output_dir,
+                                        table=review_table, **export_kwargs)
+            logger.info("  평가정보 TXT 완료")
+    else:
+        # DB 모드: 병렬 내보내기 (각각 별도 DB 연결)
+        tasks = {}
+        if common and common_table:
+            logger.info(f"  부가정보 TXT 내보내기 (소스: {common_table})")
+            tasks["부가정보"] = (
+                _export_with_own_db,
+                (txt_mod.process_common_data, baseymd, output_dir),
+                dict(table=common_table, **export_kwargs),
+            )
+        if review and review_table:
+            logger.info(f"  평가정보 TXT 내보내기 (소스: {review_table})")
+            tasks["평가정보"] = (
+                _export_with_own_db,
+                (txt_mod.process_review_data, baseymd, output_dir),
+                dict(table=review_table, **export_kwargs),
+            )
+        run_parallel(tasks, on_complete=lambda lbl, _: logger.info(f"  {lbl} TXT 완료"))
 
 
 # ============================================================
-# Step 4: 이력 테이블 적재 (dat → merchant_store)
+# Step 4: 이력 테이블 적재 (dat → merchant_stage)
 # ============================================================
 @step("Step 4: 이력 적재")
 def step_save_history(baseymd: str, output_dir: str = "./output/KB국민카드",
-                      common: bool = True, review: bool = True) -> dict:
-    """Step 3에서 생성된 dat 파일을 이력 테이블에 적재."""
+                      common: bool = True, review: bool = True,
+                      issuer_name: str = "kb") -> dict:
+    """Step 3에서 생성된 dat 파일을 이력 테이블에 적재.
+
+    Args:
+        baseymd: 기준년월
+        output_dir: dat 파일 디렉토리
+        common: 부가정보 적재 여부
+        review: 평가정보 적재 여부
+        issuer_name: 카드사 식별자 (기본: "kb")
+    """
     logger.info("Step 4: 이력 테이블 적재")
 
-    from load_history import load_from_dat_files
+    from load_history import load_from_dat_files, get_issuer_config
 
+    issuer_cfg = get_issuer_config(issuer_name)
     result = load_from_dat_files(
         baseymd=baseymd,
         output_dir=output_dir,
         load_common=common,
         load_review=review,
+        issuer=issuer_cfg,
     )
     return result
 
@@ -462,13 +489,16 @@ def run_pipeline(
     num_workers: int = 8,
     common: bool = True,
     review: bool = True,
+    input_mode: str = "db",
+    data_dir: str = None,
+    file_output_dir: str = None,
 ) -> None:
     """
     전체 파이프라인 실행.
 
-    - Step 0:   merchant_mart(source) → merchant_store(dest) 테이블 복사
+    - Step 0:   merchant_mart(source) → merchant_stage(dest) 테이블 복사
     - Step 0.5: 카테고리코드 검증 + 자동 수정 (--category-csv 옵션 시, Step 1 전에 실행)
-    - Step 1~3: merchant_store(dest) 테이블 대상으로 매핑/후처리/내보내기
+    - Step 1~3: merchant_stage(dest) 테이블 대상으로 매핑/후처리/내보내기
 
     Args:
         baseymd: 기준년월 (예: 202601)
@@ -479,15 +509,27 @@ def run_pipeline(
         category_csv: 카테고리 마스터 CSV 경로 (Step 0.5 검증용, Step 1 전에 실행)
         migration_csv: 카테고리 이전 매핑 CSV 경로 (폐지/미등록 코드 → 신규 코드)
         source_db: 원본 DB (기본: merchant_mart)
-        dest_db: 대상 DB (기본: merchant_store)
+        dest_db: 대상 DB (기본: merchant_stage)
         output_dir: TXT 출력 디렉토리
         chunk_size: 마케팅신업종 매핑 청크 크기
         num_workers: 마케팅신업종 매핑 워커 수
         common: 부가정보 처리 여부
         review: 평가정보 처리 여부
+        input_mode: 입력 모드 ("db" 또는 "file")
+        data_dir: 파일 모드 데이터 디렉토리
+        file_output_dir: 파일 모드 결과 저장 디렉토리
     """
     if steps is None:
         steps = [0, 1, 2, 3, 4]
+
+    # 파일 모드: DB 전용 Step 비활성화
+    is_file_mode = input_mode == "file"
+    if is_file_mode:
+        # Step 0(테이블 복사)과 Step 4(이력 적재)는 DB 전용
+        skipped = [s for s in steps if s in (0, 4)]
+        if skipped:
+            logger.warning(f"  파일 모드에서 Step {skipped}은 건너뜁니다 (DB 전용)")
+            steps = [s for s in steps if s not in (0, 4)]
 
     # dest DB 기준 정규화된 테이블명 (Step 1~3에서 사용)
     dest_common = f"{dest_db}.{common_table}"
@@ -497,15 +539,26 @@ def run_pipeline(
 
     logger.info("=" * 70)
     logger.info("KB 왓섭 마트 파이프라인 시작")
+    logger.info(f"  입력 모드: {input_mode}")
     logger.info(f"  기준년월: {baseymd}")
-    logger.info(f"  원본 DB: {source_db}")
-    logger.info(f"  대상 DB: {dest_db}")
+    if is_file_mode:
+        logger.info(f"  데이터 디렉토리: {data_dir}")
+    else:
+        logger.info(f"  원본 DB: {source_db}")
+        logger.info(f"  대상 DB: {dest_db}")
     logger.info(f"  부가정보: {common_table}")
     logger.info(f"  평가정보: {review_table or '(없음)'}")
     logger.info(f"  실행 단계: {steps}")
     logger.info("=" * 70)
 
-    with NcpDB() as db:
+    # DB 어댑터 선택
+    if is_file_mode:
+        from file_adapter import FileNcpDB
+        db_context = FileNcpDB(data_dir, output_dir=file_output_dir)
+    else:
+        db_context = NcpDB()
+
+    with db_context as db:
         logger.info("DB 연결 성공")
 
         # Step 0: 원본 테이블 복사
@@ -540,26 +593,37 @@ def run_pipeline(
                 raise ValueError("Step 1 실행에는 --rule-file 이 필요합니다.")
             step_marketing(db, rule_file, dest_common, chunk_size, num_workers)
 
-        # Step 2: 후처리 (dest 테이블 대상) — 공통/평가 병렬 실행 (각각 별도 DB 연결)
+        # Step 2: 후처리 (dest 테이블 대상)
         if 2 in steps:
             t = time.time()
-            pp_tasks = {}
-            if common:
-                pp_tasks["2-a"] = (_run_with_own_db, (step_postprocess_common, dest_common))
-            if review and dest_review:
-                pp_tasks["2-b"] = (_run_with_own_db, (step_postprocess_review, dest_review))
-            run_parallel(
-                pp_tasks,
-                on_complete=lambda lbl, _: logger.info(f"  Step {lbl} 완료 ({time.time() - t:.1f}s)"),
-            )
+            if is_file_mode:
+                # 파일 모드: SQLite in-memory는 멀티스레드 불가 → 순차 실행
+                if common:
+                    step_postprocess_common(db, dest_common)
+                    logger.info(f"  Step 2-a 완료 ({time.time() - t:.1f}s)")
+                if review and dest_review:
+                    step_postprocess_review(db, dest_review)
+                    logger.info(f"  Step 2-b 완료 ({time.time() - t:.1f}s)")
+            else:
+                # DB 모드: 병렬 실행 (각각 별도 DB 연결)
+                pp_tasks = {}
+                if common:
+                    pp_tasks["2-a"] = (_run_with_own_db, (step_postprocess_common, dest_common))
+                if review and dest_review:
+                    pp_tasks["2-b"] = (_run_with_own_db, (step_postprocess_review, dest_review))
+                run_parallel(
+                    pp_tasks,
+                    on_complete=lambda lbl, _: logger.info(f"  Step {lbl} 완료 ({time.time() - t:.1f}s)"),
+                )
             logger.info(f"  Step 2 전체 완료 ({time.time() - t:.1f}s)")
 
         # Step 3: TXT 내보내기 (dest 테이블 대상)
         if 3 in steps:
             step_export(db, baseymd, dest_common, dest_review,
-                        output_dir, common, review)
+                        output_dir, common, review,
+                        use_shared_db=is_file_mode)
 
-        # Step 4: 이력 테이블 적재 (dat → merchant_store 개별 테이블)
+        # Step 4: 이력 테이블 적재 (dat → merchant_stage 개별 테이블)
         if 4 in steps:
             step_save_history(baseymd, output_dir, common, review)
 
@@ -578,7 +642,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 예시:
-    # 전체 파이프라인 (merchant_mart → merchant_store 복사 → 매핑 → 후처리 → 내보내기)
+    # 전체 파이프라인 (merchant_mart → merchant_stage 복사 → 매핑 → 후처리 → 내보내기)
     python pipeline.py --baseymd 202601 \\
         --common-table "kb_왓섭_공통정보_2월전달용" \\
         --review-table "kb_왓섭_평가정보_2월전달용" \\
@@ -630,12 +694,20 @@ def main():
     parser.add_argument("--review-only", action="store_true",
                         help="평가정보만 처리")
     parser.add_argument("--prepare-stage", action="store_true",
-                        help="매핑 테스트용 경량 stage 테이블 생성 (merchant_store → merchant_stage)")
+                        help="매핑 테스트용 경량 stage 테이블 생성 (merchant_stage 내 경량 복사)")
     parser.add_argument("--dry-run", action="store_true",
                         help="매핑 Dry-Run 테스트 (DB UPDATE 없이 매핑률만 확인)")
     parser.add_argument("--dry-run-mode", choices=["full", "sample", "unmatched-only"],
                         default="full",
                         help="Dry-Run 테스트 모드 (기본: full)")
+
+    # ── 파일 모드 옵션 ──
+    parser.add_argument("--input-mode", choices=["db", "file"], default="db",
+                        help="입력 모드: db(NCP MySQL) 또는 file(로컬 Parquet/CSV) (기본: db)")
+    parser.add_argument("--data-dir", type=str, default=None,
+                        help="파일 모드 데이터 디렉토리 (--input-mode file 시 필수)")
+    parser.add_argument("--file-output-dir", type=str, default=None,
+                        help="파일 모드 결과 저장 디렉토리 (기본: data-dir/output)")
 
     args = parser.parse_args()
 
@@ -680,6 +752,11 @@ def main():
             sys.exit(1)
         return
 
+    # 파일 모드 유효성 검증
+    if args.input_mode == "file":
+        if not args.data_dir:
+            parser.error("--input-mode file 사용 시 --data-dir이 필요합니다.")
+
     # 파이프라인 본 실행 시 --baseymd 필수
     if not args.baseymd:
         parser.error("파이프라인 실행에는 --baseymd가 필요합니다.")
@@ -700,6 +777,9 @@ def main():
             num_workers=args.workers,
             common=common,
             review=review,
+            input_mode=args.input_mode,
+            data_dir=args.data_dir,
+            file_output_dir=args.file_output_dir,
         )
     except Exception as e:
         logger.error(f"파이프라인 실패: {e}", exc_info=True)

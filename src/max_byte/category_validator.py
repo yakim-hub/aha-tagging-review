@@ -19,12 +19,12 @@
 
     # 검증만 (읽기 전용)
     validator = CategoryValidator(db, "ws_categories.csv")
-    result = validator.validate("merchant_store.kb_왓섭_공통정보_2월전달용")
+    result = validator.validate("merchant_stage.kb_왓섭_공통정보_2월전달용")
 
     # 검증 + 자동 수정
     validator = CategoryValidator(db, "ws_categories.csv",
                                   migration_csv="category_migration.csv")
-    result = validator.validate_and_fix("merchant_store.kb_왓섭_공통정보_2월전달용")
+    result = validator.validate_and_fix("merchant_stage.kb_왓섭_공통정보_2월전달용")
 """
 
 import logging

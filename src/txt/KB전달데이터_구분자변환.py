@@ -32,6 +32,7 @@ def setup_project_path():
 setup_project_path()
 
 from db_utils import NcpDB
+from schemas import DB, TableNames
 
 # 경고 무시 및 pandas 설정
 warnings.filterwarnings('ignore')
@@ -154,7 +155,7 @@ def _review_query(baseymd: str, table: str) -> str:
 
 
 def load_common_data(db: NcpDB, baseymd: str,
-                     table: str = "merchant_mart.kb_왓섭_공통정보_2601_v3") -> pd.DataFrame:
+                     table: str = f"{DB.MART}.{TableNames.DEFAULT_COMMON_TABLE}") -> pd.DataFrame:
     """DB에서 부가정보 데이터 로드 (하위호환용)."""
     logger.info(f"DB에서 부가정보 데이터를 로드합니다... (테이블: {table})")
     df = db.execute(_common_query(baseymd, table))
@@ -163,7 +164,7 @@ def load_common_data(db: NcpDB, baseymd: str,
 
 
 def load_review_data(db: NcpDB, baseymd: str,
-                     table: str = "merchant_mart.kb_왓섭_평가정보_2601_v3") -> pd.DataFrame:
+                     table: str = f"{DB.MART}.{TableNames.DEFAULT_REVIEW_TABLE}") -> pd.DataFrame:
     """DB에서 평가정보 데이터 로드 (하위호환용)."""
     logger.info(f"DB에서 평가정보 데이터를 로드합니다... (테이블: {table})")
     df = db.execute(_review_query(baseymd, table))
@@ -365,7 +366,7 @@ def process_common_data(db: NcpDB, baseymd: str, output_dir: str,
                         export_split_txt_flag: bool = False,
                         export_excel: bool = False):
     """부가정보 데이터 처리 및 내보내기 (스트리밍)."""
-    tbl = table or "merchant_mart.kb_왓섭_공통정보_2601_v3"
+    tbl = table or f"{DB.MART}.{TableNames.DEFAULT_COMMON_TABLE}"
     query = _common_query(baseymd, tbl)
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -381,7 +382,7 @@ def process_review_data(db: NcpDB, baseymd: str, output_dir: str,
                         export_split_txt_flag: bool = True,
                         export_excel: bool = False):
     """평가정보 데이터 처리 및 내보내기 (스트리밍)."""
-    tbl = table or "merchant_mart.kb_왓섭_평가정보_2601_v3"
+    tbl = table or f"{DB.MART}.{TableNames.DEFAULT_REVIEW_TABLE}"
     query = _review_query(baseymd, tbl)
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)

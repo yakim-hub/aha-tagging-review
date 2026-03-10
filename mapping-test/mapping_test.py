@@ -36,6 +36,7 @@ if str(SRC_DIR) not in sys.path:
 
 from db_utils import NcpDB
 from helpers import import_korean_module, parse_table_ref
+from schemas import DB, TableNames
 
 # 로깅 설정 — DEBUG는 개발자용 (--verbose), 사용자에게는 print()로 안내
 _verbose = '--verbose' in sys.argv
@@ -53,8 +54,8 @@ _WORKER_PATH = SRC_DIR / "kb_new_marketing" / "KB마케팅신업종_매칭_worke
 CACHE_DIR = PROJECT_ROOT / ".cache"
 
 # stage 테이블 패턴
-STAGE_DB = "merchant_stage"
-STAGE_TABLE_PREFIX = "마케팅신업종_매핑_테스트_테이블_"
+STAGE_DB = DB.STAGE
+STAGE_TABLE_PREFIX = f"{TableNames.MAPPING_TEST_PREFIX}_"
 
 # 매핑 시트 후보 (원본 엑셀 판별용)
 _MAPPING_SHEET_CANDIDATES = ('카테고리매핑_취합본_수정', '카테고리매핑_취합본')
@@ -114,23 +115,26 @@ def load_rules_without_db(rule_filepath):
 
     # 원본 매핑 엑셀이면 자동 변환
     if _needs_conversion(filepath):
-        print(f"      원본 엑셀 → 변환 중...")
+        print(f"      원본 매핑 엑셀을 처리 가능한 형식으로 변환하고 있습니다...")
         from kb_new_marketing.rule_converter import convert
         rule_filepath = convert(str(filepath))
         filepath = Path(rule_filepath)
+        print(f"      변환 완료!")
 
     # 파일 읽기
+    print(f"      엑셀 파일: {filepath.name}")
     suffix = filepath.suffix.lower()
     if suffix == '.csv':
         df_rules = pd.read_csv(filepath)
     else:
         df_rules = pd.read_excel(filepath)
-    print(f"      룰 {len(df_rules)}개 로드 완료")
+    print(f"      매핑 룰 {len(df_rules):,}개를 읽었습니다.")
 
     # 전처리 + 인덱싱
     rules_list = df_rules.to_dict('records')
     processed_rules = worker.preprocess_rules(rules_list)
     common_rules, category_rules = worker.build_rule_index(processed_rules)
+    print(f"      룰 준비 완료! (카테고리별 {len(category_rules):,}개 + 공통 {len(common_rules):,}개)")
 
     return common_rules, category_rules
 
@@ -183,7 +187,7 @@ def _get_cached_table_name():
     return meta.get('table_name')
 
 
-def load_merchants_from_db(common_table, dest_db="merchant_stage", save_cache=True):
+def load_merchants_from_db(common_table, dest_db=DB.STAGE, save_cache=True):
     """DB에서 가맹점 데이터를 로드하고 선택적으로 캐시에 저장.
 
     Args:
@@ -240,7 +244,7 @@ def load_merchants_from_db(common_table, dest_db="merchant_stage", save_cache=Tr
                 comment_row = pd.read_sql(comment_query, conn)
             if not comment_row.empty:
                 comment = comment_row['TABLE_COMMENT'].iloc[0] or ''
-                # 코멘트에서 원본 테이블명 추출: "원본: merchant_store.xxx"
+                # 코멘트에서 원본 테이블명 추출: "원본: merchant_stage.xxx"
                 m = re.search(r'원본:\s*(\S+)', comment)
                 if m:
                     src_table = m.group(1)
@@ -250,7 +254,7 @@ def load_merchants_from_db(common_table, dest_db="merchant_stage", save_cache=Tr
         except Exception:
             logger.debug("원본 테이블 건수 조회 실패 (무시)", exc_info=True)
 
-    print(f"      DB에서 새로 불러옴 (가맹점 {len(df_merchants):,}건)")
+    print(f"      DB에서 가맹점 데이터를 새로 불러왔습니다. ({len(df_merchants):,}건)")
     df_merchants.attrs['original_count'] = original_count
 
     # 캐시 저장
@@ -291,7 +295,8 @@ def load_merchants_from_cache(common_table=None, dest_db=STAGE_DB):
     cached_table = _get_cached_table_name()
 
     if latest_stage and cached_table and latest_stage != cached_table:
-        print(f"      새 데이터 감지 → DB에서 다시 불러오는 중...")
+        print(f"      개발자가 새 데이터를 준비했습니다! DB에서 다시 불러오는 중...")
+        print(f"      (이전: {cached_table} → 최신: {latest_stage})")
         return load_merchants_from_db(latest_stage, dest_db, save_cache=True)
 
     if common_table:
@@ -302,13 +307,13 @@ def load_merchants_from_cache(common_table=None, dest_db=STAGE_DB):
         if not CACHE_DIR.exists():
             # 캐시 없으면 stage에서 자동 로드 시도
             if latest_stage:
-                print(f"      첫 실행 → DB에서 가맹점 데이터 불러오는 중...")
+                print(f"      첫 실행입니다. DB에서 가맹점 데이터를 다운로드합니다... (3~5분 소요)")
                 return load_merchants_from_db(latest_stage, dest_db, save_cache=True)
             raise FileNotFoundError("가맹점 데이터가 없습니다. 개발자에게 테스트 데이터 준비를 요청하세요.")
         parquets = sorted(CACHE_DIR.glob("merchants_*.parquet"), key=lambda p: p.stat().st_mtime, reverse=True)
         if not parquets:
             if latest_stage:
-                print(f"      첫 실행 → DB에서 가맹점 데이터 불러오는 중...")
+                print(f"      첫 실행입니다. DB에서 가맹점 데이터를 다운로드합니다... (3~5분 소요)")
                 return load_merchants_from_db(latest_stage, dest_db, save_cache=True)
             raise FileNotFoundError("가맹점 데이터가 없습니다. 개발자에게 테스트 데이터 준비를 요청하세요.")
         cache_file = parquets[0]
@@ -316,14 +321,21 @@ def load_merchants_from_cache(common_table=None, dest_db=STAGE_DB):
 
     if not cache_file.exists():
         if latest_stage:
-            print(f"      DB에서 가맹점 데이터 불러오는 중...")
+            print(f"      DB에서 가맹점 데이터를 불러오는 중...")
             return load_merchants_from_db(latest_stage, dest_db, save_cache=True)
         raise FileNotFoundError("가맹점 데이터가 없습니다. 개발자에게 테스트 데이터 준비를 요청하세요.")
 
     # 메타 정보 표시
     if meta_file.exists():
         meta = json.loads(meta_file.read_text())
-        print(f"      저장된 데이터 사용 (가맹점 {meta['row_count']:,}건)")
+        created = meta.get('created_at', '알 수 없음')
+        # ISO 형식 → 읽기 좋은 형식
+        try:
+            dt_obj = datetime.fromisoformat(created)
+            created = dt_obj.strftime('%Y년 %m월 %d일 %H:%M')
+        except (ValueError, TypeError):
+            pass
+        print(f"      저장된 데이터를 사용합니다. (가맹점 {meta['row_count']:,}건, 저장일: {created})")
     else:
         logger.debug(f"캐시 사용: {cache_file.name}")
 
@@ -340,7 +352,7 @@ def load_merchants_from_cache(common_table=None, dest_db=STAGE_DB):
 def run_mapping_test(
     rule_filepath,
     common_table=None,
-    dest_db="merchant_stage",
+    dest_db=DB.STAGE,
     mode="full",
     sample_per_category=10,
     use_cache=False,
@@ -368,11 +380,17 @@ def run_mapping_test(
     start_time = time.time()
 
     # ── 1. 룰 로드 ──
-    print(f"\n[1/3] 매핑 룰 준비 중...")
+    print()
+    print("=" * 60)
+    print("  매핑 테스트를 시작합니다")
+    print("=" * 60)
+    print()
+    print(f"  [1/3] 매핑 룰 파일을 읽고 있습니다...")
     common_rules, category_rules = load_rules_without_db(rule_filepath)
 
     # ── 2. 가맹점 데이터 로드 ──
-    print(f"[2/3] 가맹점 데이터 불러오는 중...")
+    print()
+    print(f"  [2/3] 가맹점 데이터를 준비하고 있습니다...")
 
     if use_cache:
         df_merchants = load_merchants_from_cache(common_table, dest_db)
@@ -385,7 +403,8 @@ def run_mapping_test(
     original_count = df_merchants.attrs.get('original_count')
     if original_count and original_count > total_merchants:
         excluded = original_count - total_merchants
-        print(f"      전체 {original_count:,}건 중 폐업/미분류 {excluded:,}건 제외 → 테스트 대상 {total_merchants:,}건")
+        print(f"      (참고) 원본 데이터 {original_count:,}건 중 폐업/미분류 {excluded:,}건은 테스트에서 제외됩니다.")
+    print(f"      테스트 대상: {total_merchants:,}건")
 
     # ── 3. 모드별 데이터 필터링 ──
     if mode == "sample":
@@ -425,7 +444,10 @@ def run_mapping_test(
     test_count = len(df_test)
 
     # ── 4. 매핑 시뮬레이션 ──
-    print(f"[3/3] 매핑 테스트 중... (가맹점 {test_count:,}건)")
+    print()
+    print(f"  [3/3] 매핑 룰을 가맹점에 적용하고 있습니다... ({test_count:,}건)")
+    print(f"        잠시 기다려 주세요. 아래 진행률 바가 100%가 되면 완료됩니다.")
+    print()
     logger.debug(f"워커 {num_workers}개, 청크 {chunk_size:,}건")
 
     # worker는 '가맹점명' 키를 기대하므로, '왓섭_가맹점명' → '가맹점명' 변환
@@ -452,18 +474,29 @@ def run_mapping_test(
 
     elapsed = time.time() - start_time
 
-    # ── 5. 미매칭 리포트 생성 ──
+    # ── 5. 미매칭 분석 + 리포트 생성 ──
     report_path = None
-    if generate_report and unmatched_count > 0:
-        print(f"      미매칭 리포트 생성 중...")
+    unmatched_df = None
+    cat_cols = ['왓섭_대분류_카테고리명', '왓섭_중분류_카테고리명',
+                '왓섭_소분류_카테고리명', '왓섭_세분류_카테고리명',
+                '왓섭_세세분류_카테고리명']
+
+    if unmatched_count > 0:
         matched_pks = {m['가맹점번호'] for m in all_mappings}
         unmatched_df = df_test[~df_test['가맹점번호'].isin(matched_pks)]
 
+        # ── 5-a. 미매칭 카테고리 요약 (콘솔 출력) ──
+        print()
+        print()
+        _print_unmatched_summary(unmatched_df, cat_cols, unmatched_count)
+
+    if generate_report and unmatched_count > 0 and unmatched_df is not None:
+        # ── 5-b. 상세 리포트 생성 ──
+        print()
+        print(f"  상세 리포트를 만들고 있습니다...")
+
         # 카테고리별 대표 샘플만 추출 (진단 + 리포트용)
         # 전체를 넘기면 openpyxl 셀 쓰기에서 수십분 소요
-        cat_cols = ['왓섭_대분류_카테고리명', '왓섭_중분류_카테고리명',
-                    '왓섭_소분류_카테고리명', '왓섭_세분류_카테고리명',
-                    '왓섭_세세분류_카테고리명']
         sample_df = unmatched_df.groupby(cat_cols, dropna=False).head(3)
 
         diagnostics = worker._diagnose_batch(
@@ -503,12 +536,75 @@ def run_mapping_test(
     return result
 
 
+def _print_unmatched_summary(unmatched_df, cat_cols, total_unmatched,
+                             max_rows=20):
+    """미매칭 카테고리 요약을 콘솔에 출력."""
+    W = 60
+
+    # 카테고리별 미매칭 건수 집계
+    cat_counts = (
+        unmatched_df
+        .groupby(cat_cols, dropna=False)
+        .size()
+        .reset_index(name='미매칭건수')
+        .sort_values('미매칭건수', ascending=False)
+    )
+    total_categories = len(cat_counts)
+
+    print("=" * W)
+    print(f"  미매칭 카테고리 요약 ({total_unmatched:,}건, {total_categories}개 카테고리)")
+    print("=" * W)
+    print()
+
+    # 카테고리 경로 조합 + 건수 출력
+    display = cat_counts.head(max_rows)
+    for idx, (_, row) in enumerate(display.iterrows(), 1):
+        # 5단계 카테고리 경로를 " > " 로 연결 (None/NaN 제거)
+        parts = []
+        for col in cat_cols:
+            val = row[col]
+            if pd.notna(val) and str(val).strip():
+                parts.append(str(val).strip())
+
+        category_path = " > ".join(parts) if parts else "(미분류)"
+        count = int(row['미매칭건수'])
+        pct = count / total_unmatched * 100
+
+        print(f"  {idx:>3}. {category_path}")
+        print(f"       {count:>8,}건 ({pct:.1f}%)")
+        print()
+
+    if total_categories > max_rows:
+        remaining = total_categories - max_rows
+        remaining_count = cat_counts.iloc[max_rows:]['미매칭건수'].sum()
+        print(f"  ... 외 {remaining}개 카테고리 ({remaining_count:,}건)")
+        print()
+
+    print("-" * W)
+    print(f"  위 카테고리에 해당하는 매핑 룰을 엑셀에서 추가/수정해 주세요.")
+    print("=" * W)
+
+
+def _format_elapsed(seconds: float) -> str:
+    """소요 시간을 읽기 좋은 형식으로 변환."""
+    m = int(seconds // 60)
+    s = int(seconds % 60)
+    if m > 0:
+        return f"{m}분 {s}초"
+    return f"{s}초"
+
+
+def _mapping_rate_bar(rate: float, width: int = 30) -> str:
+    """매핑률을 시각적 진행 바로 표현."""
+    filled = int(width * rate / 100)
+    bar = "█" * filled + "░" * (width - filled)
+    return f"  [{bar}] {rate:.1f}%"
+
+
 def print_test_summary(result):
     """테스트 결과를 콘솔에 보기 좋게 출력."""
     elapsed = result['elapsed']
-    minutes = int(elapsed // 60)
-    seconds = int(elapsed % 60)
-    time_str = f"{minutes}분 {seconds}초" if minutes > 0 else f"{seconds}초"
+    time_str = _format_elapsed(elapsed)
 
     total = result['test_target']
     matched = result['rule_matched']
@@ -517,35 +613,62 @@ def print_test_summary(result):
 
     unmatched_pct = (unmatched / total * 100) if total > 0 else 0
 
-    # 매핑률 상태 메시지
+    # 매핑률에 따른 상태 메시지 + 다음 행동 안내
     if mapping_rate >= 100.0:
-        status_line = "  >>> 매핑률 100% 달성! 수고하셨습니다 <<<"
+        status_icon = ">>>"
+        status_line = "매핑률 100% 달성! 수고하셨습니다!"
+        next_action = "  개발자에게 매핑 엑셀 파일을 전달해 주세요."
     elif mapping_rate >= 99.0:
-        status_line = f"  거의 완료! 미매칭 {unmatched:,}건만 해결하면 됩니다"
+        status_icon = " ! "
+        status_line = f"거의 완료! 미매칭 {unmatched:,}건만 해결하면 됩니다."
+        next_action = "  reports/ 폴더의 리포트를 열어 미매칭 원인을 확인하세요."
+    elif mapping_rate >= 95.0:
+        status_icon = " ! "
+        status_line = f"미매칭 {unmatched:,}건 ({unmatched_pct:.1f}%)을 해결해 주세요."
+        next_action = "  reports/ 폴더의 리포트를 열어 미매칭 원인을 확인하세요."
     else:
-        status_line = f"  미매칭 {unmatched:,}건 해결이 필요합니다"
+        status_icon = " ! "
+        status_line = f"미매칭 {unmatched:,}건 ({unmatched_pct:.1f}%)이 있습니다."
+        next_action = "  reports/ 폴더의 리포트를 열어 미매칭 원인을 확인하세요."
 
+    W = 60
     print()
-    print("=" * 52)
+    print()
+    print("=" * W)
     print("  매핑 테스트 결과")
-    print("=" * 52)
-    print(f"  사용한 룰 파일: {Path(result['rule_file']).name}")
-    print(f"  테스트 가맹점:  {total:,}건")
-    print(f"  소요 시간:      {time_str}")
-    print("-" * 52)
-    print(f"  매칭 성공:  {matched:>10,}건")
-    if unmatched > 0:
-        print(f"  미매칭:     {unmatched:>10,}건 ({unmatched_pct:.1f}%)")
-    print("-" * 52)
-    print(f"  매핑률: {mapping_rate:.1f}%")
+    print("=" * W)
     print()
-    print(status_line)
-    print("=" * 52)
+    print(f"  사용한 룰 파일 : {Path(result['rule_file']).name}")
+    print(f"  테스트 가맹점  : {total:,}건")
+    print(f"  소요 시간      : {time_str}")
+    print()
+    print("-" * W)
+    print(f"  매칭 성공      : {matched:>12,}건")
+    if unmatched > 0:
+        print(f"  미매칭         : {unmatched:>12,}건  ({unmatched_pct:.1f}%)")
+    else:
+        print(f"  미매칭         :            0건")
+    print("-" * W)
+    print()
+    print(f"  매핑률")
+    print(_mapping_rate_bar(mapping_rate))
+    print()
+    print("-" * W)
+    print(f"  {status_icon} {status_line}")
+    print()
+    print(f"  [다음 단계]")
+    print(next_action)
 
     if result.get('report_path'):
         report_name = Path(result['report_path']).name
-        print(f"  미매칭 상세 리포트: reports/{report_name}")
-        print("=" * 52)
+        print()
+        print(f"  [리포트 위치]")
+        print(f"  reports/{report_name}")
+        print(f"  리포트의 '해결가이드' 컬럼을 참고하여 엑셀을 수정한 뒤,")
+        print(f"  다시 ./test.sh 를 실행해 주세요.")
+
+    print()
+    print("=" * W)
     print()
 
 
@@ -583,7 +706,7 @@ def main():
                         help="멀티프로세싱 워커 수 (기본: 8)")
     parser.add_argument("--chunk-size", type=int, default=10000,
                         help="멀티프로세싱 청크 크기 (기본: 10000)")
-    parser.add_argument("--dest-db", default="merchant_stage",
+    parser.add_argument("--dest-db", default=DB.STAGE,
                         help="대상 DB 스키마 (기본: merchant_stage)")
     parser.add_argument("--verbose", action="store_true",
                         help="상세 로그 출력 (개발자용)")
