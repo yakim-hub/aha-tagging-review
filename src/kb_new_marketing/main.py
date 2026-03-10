@@ -304,7 +304,7 @@ def main() -> int:
 
             # Worker 모듈 import (한글 파일명 → 공용 헬퍼)
             from helpers import import_korean_module
-            _worker_path = Path(__file__).resolve().parent / 'KB마케팅신업종_매칭_worker.py'
+            _worker_path = Path(__file__).resolve().parent / 'kb_mapping_worker.py'
             _worker = import_korean_module(_worker_path)
             run_category_mapping = _worker.run_category_mapping
 

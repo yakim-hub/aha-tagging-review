@@ -138,7 +138,7 @@ mart_v2/
 │
 ├── kb_new_marketing/           # Step 1: 마케팅신업종 카테고리 매핑
 │   ├── main.py                        # 단독 실행용 CLI 오케스트레이터
-│   ├── KB마케팅신업종_매칭_worker.py     # 매핑 워커 (멀티프로세싱)
+│   ├── kb_mapping_worker.py              # 매핑 워커 (멀티프로세싱)
 │   ├── apply_keywords.py              # 키워드 포함/제외 매칭 로직
 │   ├── convert_rule_excel.py          # 레거시 변환 스크립트
 │   └── rule_converter/                # 매핑 엑셀 -> 워커 호환 형식 변환 패키지

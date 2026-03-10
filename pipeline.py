@@ -293,7 +293,7 @@ def step_marketing(db: NcpDB, rule_file: str, common_table: str,
         logger.info(f"  변환 완료: {rule_file}")
 
     # worker 모듈 동적 import (한글 파일명)
-    worker_path = SRC_DIR / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
+    worker_path = SRC_DIR / "kb_new_marketing" / "kb_mapping_worker.py"
     worker = import_korean_module(worker_path)
 
     # 테이블 검증

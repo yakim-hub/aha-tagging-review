@@ -71,7 +71,7 @@ python -m rule_converter "../input/매핑문서.xlsx"
 ```
 kb_new_marketing/
 ├── main.py                        # CLI 오케스트레이터 (테이블 검증 + 워커 호출)
-├── KB마케팅신업종_매칭_worker.py      # 핵심 매핑 엔진 (멀티프로세싱)
+├── kb_mapping_worker.py              # 핵심 매핑 엔진 (멀티프로세싱)
 ├── apply_keywords.py              # 키워드 브랜칭 패턴 적용 유틸리티
 ├── convert_rule_excel.py          # rule_converter 하위호환 래퍼
 └── rule_converter/                # 매핑 엑셀 변환 패키지
@@ -92,7 +92,7 @@ kb_new_marketing/
 **필수 SELECT 컬럼**: `가맹점번호`, `가맹점업종코드`, `왓섭_카테고리코드`, `왓섭_가맹점명`(또는 `가맹점명`)
 **필수 UPDATE 컬럼**: `마케팅신업종대분류구분명`, `마케팅신업종중분류구분명`, `마케팅신업종세분류구분명`, `마케팅신업종세세분류구분명`, `마케팅신업종세세분류구분코드`
 
-### KB마케팅신업종_매칭_worker.py — 매핑 워커
+### kb_mapping_worker.py — 매핑 워커
 
 멀티프로세싱 기반 카테고리 매핑 엔진. 전체 매핑 프로세스의 핵심 로직을 담당합니다.
 

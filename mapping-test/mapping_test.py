@@ -48,7 +48,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # worker 모듈 동적 import (한글 파일명)
-_WORKER_PATH = SRC_DIR / "kb_new_marketing" / "KB마케팅신업종_매칭_worker.py"
+_WORKER_PATH = SRC_DIR / "kb_new_marketing" / "kb_mapping_worker.py"
 
 # 캐시 디렉토리
 CACHE_DIR = PROJECT_ROOT / ".cache"

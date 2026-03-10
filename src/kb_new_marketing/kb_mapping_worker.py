@@ -2321,7 +2321,7 @@ def run_category_mapping(rule_filepath, target_table, chunk_size=10000, num_work
             }
 
     사용 예시:
-        from KB마케팅신업종_매칭_worker import run_category_mapping
+        from kb_mapping_worker import run_category_mapping
         result = run_category_mapping('./data/룰파일.xlsx', engine=engine)
     """
     # 시작 시간 기록 (소요 시간 계산용)
